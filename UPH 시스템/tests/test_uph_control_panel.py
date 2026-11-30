@@ -219,7 +219,7 @@ class StallAlert(unittest.TestCase):
         self.assertIsNone(self.m.observe(True, None, None))
 
     def test_threshold_env_floor_and_invalid(self):
-        for raw, expected in (("35", 2100), ("3", 600), ("abc", 2100)):
+        for raw, expected in (("35", 2100), ("3", 600), ("abc", 1800)):
             with mock.patch.dict(os.environ, {"UPH_ALERT_NO_DONE_MIN": raw}):
                 self.assertEqual(cp._alert_threshold_sec(), expected, raw)
 
@@ -300,6 +300,137 @@ class StallRestart(unittest.TestCase):
         self.assertEqual(m.observe(True, 1000, None), "alert")
         clock.t = 10000
         self.assertEqual(m.observe(True, 1601, None), "alert")
+
+
+class WorkHoursOnly(unittest.TestCase):
+    """AX-20261130-01: 작업 중인 동이 있을 때만 새 멈춤 알림."""
+
+    def test_active_dongs_from_last_event(self):
+        rows = [("B동", "시작"), ("D동", "시작"), ("F동", "시작"),
+                ("B동", "중지"), ("D동", "중지"), ("D동", "재시작"), ("F동", "마감")]
+        self.assertEqual(cp.active_dongs_from_events(rows), {"D동"})
+        self.assertEqual(cp.active_dongs_from_events([]), set())
+        self.assertEqual(cp.active_dongs_from_events([("A동", "변경"), ("B동", "추가")]), {"A동", "B동"})
+
+    def test_no_work_holds_alert_then_alerts_when_work_starts(self):
+        clock = Clock()
+        m = cp.StallMonitor(threshold_sec=600, clock=clock)
+        clock.t += 5000
+        self.assertIsNone(m.observe(True, 1000.0, None, may_alert=False))   # 야간: 알리지 않음
+        self.assertEqual(m.observe(True, 1000.0, None, may_alert=True), "alert")  # 작업 시작 시 여전히 멈춰 있으면 알림
+
+    def test_no_work_still_reports_recovery(self):
+        clock = Clock()
+        m = cp.StallMonitor(threshold_sec=600, clock=clock)
+        clock.t += 700
+        self.assertEqual(m.observe(True, 1000.0, None), "alert")
+        clock.t += 10
+        self.assertEqual(m.observe(True, 1000.0, clock.t, may_alert=False), "recovered")  # 마감 후라도 복구는 알림
+
+    def test_work_status_unknown_allows_alert(self):
+        clock = Clock()
+        w = cp.WorkStatus(query=lambda: None, clock=clock)
+        self.assertTrue(w.may_alert())                    # 조회 전
+        w.refresh_if_due(start_thread=False)
+        self.assertFalse(w.may_alert())                   # 켠 직후 30초는 첫 결과를 기다림
+        clock.t += 30
+        self.assertTrue(w.may_alert())                    # 그 뒤 조회 실패 = 모름 → 알림 허용
+        w2 = cp.WorkStatus(query=lambda: set())
+        w2.refresh_if_due(start_thread=False)
+        self.assertFalse(w2.may_alert())                  # 작업 중인 동 없음
+        w3 = cp.WorkStatus(query=lambda: {"B동"})
+        w3.refresh_if_due(start_thread=False)
+        self.assertTrue(w3.may_alert())
+
+    def test_hung_query_makes_old_empty_result_stale(self):
+        # Codex 검토 1: 빈 집합 뒤 조회가 멈추면 오래된 '작업 없음'으로 알림을 계속 막으면 안 된다
+        clock = Clock()
+        w = cp.WorkStatus(query=lambda: set(), interval=60, clock=clock)
+        w.refresh_if_due(start_thread=False)
+        self.assertFalse(w.may_alert())
+        w._busy = True                                    # 다음 조회가 끝나지 않는 상황
+        clock.t += cp.WorkStatus.STALE_SEC
+        self.assertFalse(w.may_alert())
+        clock.t += 1
+        self.assertTrue(w.may_alert())
+
+    def test_failure_after_success_allows_alert(self):
+        clock = Clock()
+        results = iter([set(), None])
+        w = cp.WorkStatus(query=lambda: next(results), interval=60, clock=clock)
+        w.refresh_if_due(start_thread=False)
+        self.assertFalse(w.may_alert())
+        clock.t += 60
+        w.refresh_if_due(start_thread=False)
+        self.assertTrue(w.may_alert())
+
+    def test_query_exception_does_not_stick_busy(self):
+        clock = Clock()
+        w = cp.WorkStatus(query=mock.Mock(side_effect=RuntimeError("x")), interval=60, clock=clock)
+        w.refresh_if_due(start_thread=False)
+        self.assertFalse(w._busy)
+        clock.t += 30
+        self.assertTrue(w.may_alert())
+
+    def test_first_query_pending_holds_new_alert(self):
+        # Codex 검토 2: 첫 조회 결과 전에는 새 멈춤 알림을 잠깐 보류
+        clock = Clock()
+        w = cp.WorkStatus(query=lambda: set(), clock=clock)
+        w._first_at = clock.t
+        w._busy = True
+        self.assertFalse(w.may_alert())
+
+    def test_statement_timeout_passed(self):
+        conn = mock.Mock()
+        conn.cursor.return_value.fetchall.return_value = []
+        connect = mock.Mock(return_value=conn)
+        cp.query_active_dongs(url="x", connect=connect)
+        self.assertIn("statement_timeout", connect.call_args.kwargs["options"])
+
+    def test_work_status_refresh_interval(self):
+        clock = Clock()
+        calls = []
+        w = cp.WorkStatus(query=lambda: calls.append(1) or set(), interval=60, clock=clock)
+        w.refresh_if_due(start_thread=False)
+        clock.t += 59
+        w.refresh_if_due(start_thread=False)
+        self.assertEqual(len(calls), 1)
+        clock.t += 1
+        w.refresh_if_due(start_thread=False)
+        self.assertEqual(len(calls), 2)
+
+    def test_query_failure_returns_none(self):
+        self.assertIsNone(cp.query_active_dongs(url="x", connect=mock.Mock(side_effect=OSError("down"))))
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(cp, "BASE_DIR", d), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DATABASE_URL", None)
+            self.assertIsNone(cp.query_active_dongs())
+
+    def test_query_uses_kst_today_and_order(self):
+        conn = mock.Mock()
+        conn.cursor.return_value.fetchall.return_value = [("B동", "시작")]
+        self.assertEqual(cp.query_active_dongs(url="x", connect=mock.Mock(return_value=conn)), {"B동"})
+        sql = conn.cursor.return_value.execute.call_args.args[0]
+        self.assertIn("Asia/Seoul", sql)
+        self.assertIn("ORDER BY event_time, id", sql)
+        conn.close.assert_called_once()
+
+    def test_app_passes_may_alert(self):
+        app = cp.App.__new__(cp.App)
+        app.root = mock.Mock()
+        app.alert_label = mock.Mock()
+        app.watchdog_panel = _panel("watchdog_agent.py")
+        app.download_panel = _panel("uph_download_macro.py")
+        for p in (app.watchdog_panel, app.download_panel):
+            p.unexpected_exit = None
+            p.started_mono = 0.0
+            p.last_done_mono = None
+        app.stall = mock.Mock()
+        app.stall.observe.return_value = None
+        app.work = cp.WorkStatus(query=lambda: set())
+        app.work.refresh_if_due(start_thread=False)
+        app._check_alerts()
+        self.assertFalse(app.stall.observe.call_args.kwargs["may_alert"])
 
 
 class AppAlerts(_TmpLog):

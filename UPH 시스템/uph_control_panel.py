@@ -181,13 +181,14 @@ def _setting(name, default=""):
 # ── UPH 수집 멈춤 알림 (2026-10-23) ──
 # 10/19~22 수집이 8~16시간씩 멈췄는데 사람이 알아채기 전까지 아무 신호가 없었다. 제어판이 켜져 있는 동안
 # ① 매크로가 돌고 있는데 [DONE]이 오래 없거나 ② 프로세스가 스스로 죽으면 바로 알린다.
-# 기준 35분: 서버 생성 대기가 실측 최대 16.5분(10/22)·요청당 상한 30분이라 정상 회차를 잘못 잡지 않도록 여유를 둔다.
+# 기준 30분(2026-11-30 사용자 확정, 처음엔 35분): 서버 생성 대기 실측 최대 16.5분(10/22).
+# 요청당 다운로드 대기 상한도 30분이라 그 상한까지 가는 드문 회차는 알림이 날 수 있다(그 자체가 지연 신호).
 def _alert_threshold_sec():
     try:
-        minutes = int(_setting("UPH_ALERT_NO_DONE_MIN", "35"))
+        minutes = int(_setting("UPH_ALERT_NO_DONE_MIN", "30"))
         return max(10, minutes) * 60   # 너무 짧게 잡아 정상 회차마다 울리는 것 방지
     except ValueError:
-        return 35 * 60
+        return 30 * 60
 
 
 class StallMonitor:
@@ -200,8 +201,10 @@ class StallMonitor:
         self.alerted_at = None
         self.started_at = None
 
-    def observe(self, running, started_at, last_done_at):
-        """'alert' | 'recovered' | None. 실행 중이 아니면(사람이 끔·죽음 알림은 별도) 판단을 초기화한다."""
+    def observe(self, running, started_at, last_done_at, may_alert=True):
+        """'alert' | 'recovered' | None. 실행 중이 아니면(사람이 끔·죽음 알림은 별도) 판단을 초기화한다.
+        may_alert=False(작업 중인 동이 없음)면 새 멈춤 알림만 보류한다 — 이미 낸 알림의 복구 판단은 계속한다.
+        작업이 다시 시작될 때 매크로가 그동안 계속 멈춰 있었다면 바로 알린다(휴식 중에도 멈춰 있던 것이라 실제 문제)."""
         if not running or started_at is None:
             self.active, self.alerted_at, self.started_at = False, None, None
             return None
@@ -214,11 +217,100 @@ class StallMonitor:
                 self.active, self.alerted_at = False, None
                 return "recovered"
             return None
+        if not may_alert:
+            return None
         reference = max(x for x in (started_at, last_done_at) if x is not None)
         if now - reference >= self.threshold:
             self.active, self.alerted_at = True, now
             return "alert"
         return None
+
+
+# ── 작업 중인 동이 있을 때만 멈춤 알림 (AX-20261130-01) ──
+# 11-25 00:04처럼 아무도 일하지 않는 야간·휴일·마감 후에도 슬랙이 울렸다. 오늘(KST) 인원 기록에서
+# 동별 마지막 이벤트가 '작업 중'(시작·변경·추가·제외·재시작)인 동이 하나라도 있을 때만 새 멈춤을 알린다.
+# '중지'(휴식)·'마감'이 마지막이면 작업 중 아님. DB를 못 읽으면(None) 알림을 막지 않는다 — 모르는 상태로 알림을 숨기지 않음.
+WORKING_EVENTS = ("시작", "변경", "추가", "제외", "재시작")
+WORK_STATUS_REFRESH_SEC = 60
+
+
+def active_dongs_from_events(rows):
+    """rows: (dong, event_type) 목록, event_time·id 순. 마지막 이벤트가 작업 중인 동의 집합."""
+    last = {}
+    for dong, event_type in rows:
+        last[dong] = event_type
+    return {d for d, ev in last.items() if ev in WORKING_EVENTS}
+
+
+def query_active_dongs(url=None, connect=None):
+    """오늘 작업 중인 동 집합. 설정·접속·조회 실패면 None (호출 쪽은 '모름'으로 다룬다)."""
+    url = url if url is not None else _setting("DATABASE_URL")
+    if not url:
+        return None
+    try:
+        if connect is None:
+            import psycopg2
+            connect = psycopg2.connect
+        # connect_timeout은 접속까지만 — 조회 자체도 5초로 끊는다 (Codex 검토: 조회가 멈추면 스레드가 안 끝남)
+        conn = connect(url, connect_timeout=5, options="-c statement_timeout=5000")
+        try:
+            cur = conn.cursor()
+            cur.execute("""SELECT dong, event_type FROM manpower_log
+                           WHERE work_date = (now() AT TIME ZONE 'Asia/Seoul')::date
+                           ORDER BY event_time, id""")
+            return active_dongs_from_events(cur.fetchall())
+        finally:
+            conn.close()
+    except Exception:
+        return None
+
+
+class WorkStatus:
+    """작업 중인 동을 배경 스레드에서 주기적으로 읽어 둔다 (1초 tick이 DB를 기다리지 않게)."""
+
+    FIRST_QUERY_GRACE_SEC = 30     # 제어판 켠 직후 첫 조회 결과를 기다리는 시간 (Codex 검토)
+    STALE_SEC = 3 * WORK_STATUS_REFRESH_SEC   # 마지막 성공 조회가 이보다 오래되면 '모름' (Codex 검토)
+
+    def __init__(self, query=query_active_dongs, interval=WORK_STATUS_REFRESH_SEC, clock=time.monotonic):
+        self.query, self.interval, self.clock = query, interval, clock
+        self.dongs = None          # None = 아직 모름/조회 실패
+        self._ok_at = None         # 마지막으로 조회에 성공한 시각
+        self._first_at = None      # 첫 조회를 시작한 시각
+        self._last = None
+        self._busy = False
+
+    def refresh_if_due(self, start_thread=True):
+        now = self.clock()
+        if self._first_at is None:
+            self._first_at = now
+        if self._busy or (self._last is not None and now - self._last < self.interval):
+            return
+        self._busy, self._last = True, now
+        if start_thread:
+            threading.Thread(target=self._run, daemon=True).start()
+        else:
+            self._run()
+
+    def _run(self):
+        try:
+            result = self.query()
+            self.dongs = result
+            if result is not None:
+                self._ok_at = self.clock()
+        except Exception:
+            self.dongs = None
+        finally:
+            self._busy = False
+
+    def may_alert(self):
+        now = self.clock()
+        if self._ok_at is None:
+            # 아직 한 번도 성공 못 함: 켠 직후 잠깐은 결과를 기다리고, 그 뒤엔 모름 → 알림 허용
+            return not (self._first_at is not None and now - self._first_at < self.FIRST_QUERY_GRACE_SEC
+                        and self.dongs is None)
+        if now - self._ok_at > self.STALE_SEC or self.dongs is None:
+            return True            # 오래된 결과·조회 실패는 믿지 않는다
+        return bool(self.dongs)
 
 
 ALERT_WEBHOOK_ENV = "UPH_ALERT_WEBHOOK_URL"   # 선택: 메신저 수신 웹훅 주소(.env). 없으면 화면 알림만.
@@ -668,6 +760,7 @@ class App:
         self.alert_label = ttk.Label(root, text="", foreground="#c0392b", font=("맑은 고딕", 10, "bold"))
         self.alert_label.pack(pady=(0, 6))
         self.stall = StallMonitor()
+        self.work = WorkStatus()
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         # X 버튼(on_close)이 아닌 경로로 창이 없어지는 경우(허브 종료 등)도 기록한다
@@ -700,7 +793,11 @@ class App:
         if "stall" in self.active_alerts and (not running or p.started_mono != getattr(self, "_stall_run", None)):
             # 멈춤 경고는 그 실행에 대한 것 — 매크로를 끄거나 새로 시작하면 내린다 (새 실행의 멈춤은 다시 판단) (Codex 검토)
             self.notify("stall", "다운로드 매크로가 중지되거나 새로 시작되어 이전 멈춤 경고를 내립니다.", recovered=True)
-        result = self.stall.observe(running, p.started_mono, p.last_done_mono)
+        work = getattr(self, "work", None)
+        if work is not None:
+            work.refresh_if_due()
+        may_alert = work.may_alert() if work is not None else True
+        result = self.stall.observe(running, p.started_mono, p.last_done_mono, may_alert=may_alert)
         if result == "alert":
             self._stall_run = p.started_mono
         if result == "alert":
