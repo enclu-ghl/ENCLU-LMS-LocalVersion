@@ -107,6 +107,10 @@ powershell -ExecutionPolicy Bypass -File ax\setup-dev-pc.ps1 -Install
   ```
 - **끝:** "오늘 작업 마무리"라고 말한다. 두 저장소 모두 비밀값을 점검하고, 커밋하고, push한다.
 - **다른 PC로 옮기기 전에 반드시 push한다.** push하지 않고 다른 PC에서 같은 파일을 고치면 충돌이 난다.
+- **자동 알림·자동 저장 (2026-12-01):** 세션을 열면 원격 새 커밋·커밋 안 된 변경을 알려 주고 '작업 시작'을 묻는다.
+  안 올린 작업이 있으면 1시간에 한 번 '작업 마무리'를 알린다. 마무리를 잊으면 세션 종료 때와 매일 23:30에
+  `ax\session-sync.ps1 autosave`가 자동 커밋·push한다. 비밀값·IP·엑셀 등이 있으면 커밋하지 않고 다음 세션 시작 때 알린다.
+  기록: `%LOCALAPPDATA%\enclu-session-sync\autosave.log`. 23:30 예약 작업은 셋업 스크립트가 PC마다 등록한다.
 
 ## 3. PC마다 다른 것 (GitHub로 안 맞춰지는 것)
 | 항목 | 위치 | 비고 |

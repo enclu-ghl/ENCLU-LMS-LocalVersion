@@ -164,6 +164,17 @@ if (Has 'git') {
     }
 }
 
+# ---------------------------------------------------------------- 3-2. 작업 시작·마무리 자동화
+Step '3-2. 작업 시작·마무리 자동화 (훅 + 매일 23:30 자동 저장)'
+if (Test-Path (Join-Path $Root '.claude\settings.json')) { Ok '훅 설정 있음: 세션 시작 때 점검, 응답마다 마무리 알림, 세션 종료 때 자동 저장' }
+else { Warn '.claude\settings.json 없음 — git pull 확인' }
+if (Get-ScheduledTask -TaskName 'ENCLU 작업 자동 저장' -ErrorAction SilentlyContinue) { Ok '예약 작업 있음: ENCLU 작업 자동 저장 (매일 23:30)' }
+else {
+    powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'ax\session-sync.ps1') install
+    if (Get-ScheduledTask -TaskName 'ENCLU 작업 자동 저장' -ErrorAction SilentlyContinue) { Ok '예약 작업 등록: ENCLU 작업 자동 저장 (매일 23:30)' }
+    else { Warn '예약 작업 등록 실패 — powershell -File ax\session-sync.ps1 install 을 직접 실행' }
+}
+
 # ---------------------------------------------------------------- 4. 파이썬 패키지
 Step '4. 파이썬 패키지'
 if ($SkipPip) { Info '건너뜀 (-SkipPip)' }
