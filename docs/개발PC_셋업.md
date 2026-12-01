@@ -84,15 +84,13 @@ powershell -ExecutionPolicy Bypass -File ax\setup-dev-pc.ps1 -Install
    ```
    - 복원은 DB가 비어 있을 때만 한다. 사본을 최신으로 바꾸려면 pgAdmin이나 psql에서 `DROP DATABASE enclu_scm;`을 한 뒤 다시 실행한다.
 
-### 1-5. (선택) Claude 메모리 옮기기
-Claude Code 메모리는 저장소가 아니라 PC의 사용자 폴더에 있다.
-- 서버 PC: `%USERPROFILE%\.claude\projects\<프로젝트 경로 이름>\memory\`
-- 새 PC에서 이 저장소로 Claude를 한 번 열면 같은 이름 형식의 폴더가 생긴다. 그 안의 `memory\`에 서버 PC 파일을 복사한다.
-- 메모리에는 개인 메모가 있으니 GitHub에는 올리지 않는다.
-  필요한 작업 지식은 이미 `docs/HANDOFF.md`, `DECISIONS.md`, 스킬 문서에 있으므로, 옮기지 않아도 개발은 된다.
-
-### 1-6. (선택) Claude·Codex 플러그인
-superpowers, codex 같은 사용자 단위 플러그인은 PC마다 따로 설치한다. 저장소의 `.claude/skills`는 자동으로 따라온다.
+### 1-5. Claude·Codex 사용자 환경 (자동)
+에이전트 7개, 사용자 스킬, 훅·설정, 플러그인(superpowers·frontend-design·codex), 프로젝트 메모리는
+비공개 저장소 **`enclu-ghl/claude-dev-env`** 로 맞춘다. 셋업 스크립트 3-1 단계가 처음 한 번 받아서 적용한다.
+- 위치: `$HOME\claude-dev-env`, 스크립트: `sync.ps1` (`pull` = 받아서 적용, `push` = 올리기)
+- PC마다 사용자 이름이 달라도 된다. 경로는 자동으로 바뀐다.
+- 로그인 정보, 대화 기록, Codex `config.toml`(Codex 앱이 만듦)은 넣지 않는다. 노트북에서는 Claude 앱과 Codex 앱에 로그인만 하면 된다.
+- 적용한 뒤에는 Claude 앱과 Codex 앱을 다시 연다.
 
 ---
 
@@ -111,4 +109,5 @@ superpowers, codex 같은 사용자 단위 플러그인은 PC마다 따로 설�
 | DB 접속정보 | 각 프로그램 폴더 `.env` | 셋업 스크립트가 로컬 DB 기준으로 만든다 |
 | DB 데이터 | 로컬 PostgreSQL | 서버 백업으로 복원한다(1-4) |
 | UPH 제어판 접속 코드·슬랙 웹훅 | `UPH 시스템\.env` | 개발 PC는 비워 둔다. 서버 PC 값은 공유하지 않는다 |
-| Claude 메모리·플러그인 | 사용자 폴더 | 1-5, 1-6 |
+| Claude·Codex 에이전트·스킬·플러그인·메모리 | 사용자 폴더 | 비공개 `claude-dev-env`로 맞춘다(1-5). 작업 시작 `sync.ps1 pull`, 끝 `sync.ps1 push` |
+| Claude·Codex 로그인 | 사용자 폴더 | PC마다 직접 로그인한다 |

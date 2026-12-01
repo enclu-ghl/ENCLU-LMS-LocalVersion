@@ -148,6 +148,22 @@ if (Has 'git') {
     }
 }
 
+# ---------------------------------------------------------------- 3-1. Claude·Codex 사용자 환경 (비공개 저장소)
+Step '3-1. Claude·Codex 사용자 환경 (에이전트·스킬·플러그인·메모리)'
+$EnvRepo = Join-Path $HOME 'claude-dev-env'
+if (Has 'git') {
+    if (-not (Test-Path (Join-Path $EnvRepo '.git'))) {
+        Info '받기: enclu-ghl/claude-dev-env (비공개) → 처음이라 플러그인까지 설치'
+        if (Has 'gh') { gh repo clone enclu-ghl/claude-dev-env $EnvRepo } else { git clone https://github.com/enclu-ghl/claude-dev-env.git $EnvRepo }
+        if (Test-Path (Join-Path $EnvRepo 'sync.ps1')) {
+            powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $EnvRepo 'sync.ps1') pull -Plugins -ProjectPath $Root
+            Ok 'Claude·Codex 환경을 서버 PC와 같게 맞춤 — Claude 앱·Codex 앱을 다시 열 것'
+        } else { Warn 'claude-dev-env를 받지 못함 (gh auth login 확인)' }
+    } else {
+        Ok "있음: $EnvRepo — 작업 시작 때 sync.ps1 pull, 끝날 때 sync.ps1 push"
+    }
+}
+
 # ---------------------------------------------------------------- 4. 파이썬 패키지
 Step '4. 파이썬 패키지'
 if ($SkipPip) { Info '건너뜀 (-SkipPip)' }
