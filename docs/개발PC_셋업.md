@@ -72,6 +72,11 @@ powershell -ExecutionPolicy Bypass -File ax\setup-dev-pc.ps1 -Install
   입력한 값은 `.env`에만 저장되고, `.env`는 git에서 제외된다.
 - 끝에 **"남은 할 일"** 목록이 나온다. 처리한 뒤 다시 실행하면 된다. 여러 번 실행해도 안전하다.
 - Codex 로그인이 남았다고 나오면 `codex login`을 실행한다.
+  - `codex`를 못 찾으면 PowerShell을 새로 연다.
+  - "스크립트를 실행할 수 없으므로"라는 오류가 나면 아래를 한 번 실행한다(노트북에서 실제로 겪음).
+    ```powershell
+    Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+    ```
 
 ### 1-4. DB 데이터 채우기 (서버 백업 사본)
 1. 서버 PC에서 최신 백업 파일 `enclu_scm_YYYYMMDD.sql.gz`를 가져온다. 백업은 매일 자동으로 만들어진다.
