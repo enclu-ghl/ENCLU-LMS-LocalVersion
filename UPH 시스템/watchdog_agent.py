@@ -36,7 +36,7 @@ import time
 import json
 import sqlite3
 import logging
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 
 import pandas as pd
 from bs4 import BeautifulSoup
@@ -242,6 +242,8 @@ def init_cache_db():
             PRIMARY KEY (order_key, status)
         )
     """)
+    # 작은 상태값 보관(예: SKU 요약 마지막 성공일) — 재시작해도 이어서 계산하기 위함 (AX-20261204-01)
+    conn.execute("CREATE TABLE IF NOT EXISTS agent_state (key TEXT PRIMARY KEY, value TEXT)")
     conn.commit()
     return conn
 
@@ -673,6 +675,41 @@ def build_sku_daily_shipment(engine, date_from, date_to, chunk_size=2000):
     return len(rows)
 
 
+SKU_AGG_MAX_CATCHUP_DAYS = 45   # 따라잡기 상한 — 원본(order_status_log) 보존 2개월 안쪽
+
+
+def sku_agg_start(today, last_done):
+    """요약 재계산 시작일. 평소엔 최근 SKU_AGG_LOOKBACK_DAYS일이지만, 마지막으로 요약된 날짜(last_done)가
+    그보다 오래됐으면 거기서부터 다시 센다 — 주기가 재계산 범위보다 길어도 빈 날이 생기지 않게.
+    (2026-12-03 실측: 주기 7일 > 범위 3일이라 11-28부터 요약이 비었다. AX-20261204-01)"""
+    start = today - timedelta(days=SKU_AGG_LOOKBACK_DAYS)
+    if last_done is not None:
+        start = min(start, last_done - timedelta(days=SKU_AGG_LOOKBACK_DAYS))
+    return max(start, today - timedelta(days=SKU_AGG_MAX_CATCHUP_DAYS))
+
+
+def sku_agg_last_done(engine):
+    """요약 테이블에 들어 있는 가장 최근 날짜(없으면 None). 마지막 성공일 기록이 없을 때(첫 실행·캐시 리셋)만 쓴다
+    — 중간에 빈 날이 있어도 최신 행에 가려지므로 평소 기준으로는 쓰지 않는다(Codex 검토 1)."""
+    with engine.connect() as conn:
+        return conn.execute(text("SELECT MAX(work_date) FROM sku_daily_shipment")).scalar()
+
+
+def sku_agg_last_run(cache_conn):
+    """마지막으로 요약을 성공한 날짜(KST, 로컬 캐시 agent_state). 없으면 None."""
+    row = cache_conn.execute("SELECT value FROM agent_state WHERE key = 'sku_agg_last_run'").fetchone()
+    try:
+        return date.fromisoformat(row[0]) if row and row[0] else None
+    except ValueError:
+        return None
+
+
+def set_sku_agg_last_run(cache_conn, d):
+    cache_conn.execute("INSERT INTO agent_state (key, value) VALUES ('sku_agg_last_run', ?) "
+                       "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (d.isoformat(),))
+    cache_conn.commit()
+
+
 def cleanup_old_downloads(folder, keep_n=KEEP_LATEST_FILES, protected=()):
     """감시폴더에 WMS 다운로드 파일이 계속 쌓이는 것을 방지 — 수정시각(mtime) 기준
     최신 keep_n개만 남기고 나머지는 삭제한다. 이미 처리(diffing)까지 끝난 파일들이라
@@ -813,8 +850,14 @@ def main():
             if time.time() - last_sku_agg >= SKU_AGG_INTERVAL_SEC:
                 try:
                     today_kst = datetime.now(KST).date()
-                    d_from = today_kst - timedelta(days=SKU_AGG_LOOKBACK_DAYS)
+                    last = sku_agg_last_run(cache_conn) or sku_agg_last_done(engine)
+                    d_from = sku_agg_start(today_kst, last)
+                    if last is not None and last - timedelta(days=SKU_AGG_LOOKBACK_DAYS) < d_from:
+                        log.warning(f"SKU 요약 따라잡기 상한({SKU_AGG_MAX_CATCHUP_DAYS}일) 초과 — "
+                                    f"{last - timedelta(days=SKU_AGG_LOOKBACK_DAYS)} ~ {d_from - timedelta(days=1)}은 "
+                                    f"자동 보충 안 함. 원본이 남아 있으면 웹앱 요약 보충으로 채울 것")
                     n = build_sku_daily_shipment(engine, d_from, today_kst)
+                    set_sku_agg_last_run(cache_conn, today_kst)
                     log.info(f"SKU별 일별 출고 요약 갱신: {d_from} ~ {today_kst} ({n}건)")
                 except Exception:
                     log.exception("SKU별 일별 출고 요약 갱신 실패 (감시는 계속 유지됨)")

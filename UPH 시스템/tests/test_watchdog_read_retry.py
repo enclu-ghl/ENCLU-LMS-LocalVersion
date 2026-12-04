@@ -77,6 +77,7 @@ class WatchdogReadRetry(unittest.TestCase):
         with mock.patch.object(wa, "get_engine"), \
              mock.patch.object(wa, "DongMappingCache"), \
              mock.patch.object(wa, "build_sku_daily_shipment", return_value=0), \
+             mock.patch.object(wa, "sku_agg_last_done", return_value=None), \
              mock.patch.object(wa, "read_wms_file", side_effect=fake_read), \
              mock.patch.object(wa, "merge_duplicate_rows", side_effect=merge or self._record_merge), \
              mock.patch.object(wa, "is_file_settled", side_effect=settled), \
