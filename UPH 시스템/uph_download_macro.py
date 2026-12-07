@@ -150,6 +150,106 @@ EXHAUSTED_LOOP_INTERVAL_SEC = _exhausted_loop_interval()
 # 다운로드관리자에서 요청 하나를 기다리는 최대 시간. 예전엔 무제한이라, 처음 보는 상태(2026-10-16 "오류\nreCAPTCHA
 # 오류입니다…")가 나오자 같은 요청을 3시간 동안 6초마다 다시 조회했다. 성수기 긴 생성 시간을 고려해 넉넉히 30분.
 DOWNLOAD_POLL_TIMEOUT_SEC = _positive_int_env("UPH_DOWNLOAD_POLL_TIMEOUT_SEC", 1800)
+# ── 재확인 조각 나누기 (2026-12-07) ──
+# 21일치를 한 번에 조회하면 12월 물량에서 WMS 생성이 30분을 넘겨(진척 50~60% 정체) 12-04 15:42부터 217회 연속
+# 실패했다. 게다가 마지막(배송일) 조회를 시작해야 '재확인함'으로 쳤기 때문에, 앞 조회가 실패하면 3.5일 주기가
+# 아니라 매 회차 재확인을 다시 넣어 회차마다 30분씩 버렸다(수집 간격 약 40분).
+# → 기간을 RECON_CHUNK_DAYS일 조각으로 나눠(최근 조각 먼저, 송장입력일·배송일 번갈아) 회차마다 최대
+#   RECON_CHUNKS_PER_ROUND개만 처리한다. 실패한 조각은 뒤로 돌려 다시 시도하고 RECON_CHUNK_MAX_ATTEMPTS번
+#   실패하면 이번 주기에서 뺀다. 모든 조각이 끝나면(성공·포기) 주기 시작 시각부터 RECON_INTERVAL_SEC 뒤에 다시 채운다.
+RECON_CHUNK_DAYS = _positive_int_env("UPH_RECON_CHUNK_DAYS", 3)
+RECON_CHUNKS_PER_ROUND = _positive_int_env("UPH_RECON_CHUNKS_PER_ROUND", 2)
+RECON_CHUNK_MAX_ATTEMPTS = _positive_int_env("UPH_RECON_CHUNK_MAX_ATTEMPTS", 3)
+# 조각 하나는 작으니 기다림도 짧게 — 막힌 조각이 평소 수집을 30분씩 붙잡지 않게
+RECON_POLL_TIMEOUT_SEC = min(DOWNLOAD_POLL_TIMEOUT_SEC, _positive_int_env("UPH_RECON_POLL_TIMEOUT_SEC", 900))
+
+
+def recon_chunks(start_off=None, end_off=None, size=None):
+    """[(시작, 끝)] 최근 조각부터. 예: -21~-1, 3일 → (-3,-1), (-6,-4), …, (-21,-19)."""
+    start_off = RECON_START_OFFSET_DAYS if start_off is None else start_off
+    end_off = RECON_END_OFFSET_DAYS if end_off is None else end_off
+    size = max(1, RECON_CHUNK_DAYS if size is None else size)
+    out, hi = [], end_off
+    while hi >= start_off:
+        lo = max(start_off, hi - size + 1)
+        out.append((lo, hi))
+        hi = lo - 1
+    return out
+
+
+RECON_CARRY_MAX_AGE_DAYS = 60   # 포기한 조각을 다음 주기로 넘길 때, 이보다 오래된 날짜는 버린다
+
+
+class ReconQueue:
+    """오래된 잔여 재확인 조각 대기열. 브라우저와 무관하게 시험할 수 있게 시각·오늘 날짜를 인자로 받는다.
+    조각은 주기를 채울 때 **실제 날짜(d1~d2)로 고정**한다 — 상대 날짜로 두면 포기한 조각이 다음 주기에
+    다른 날짜를 가리켜, 그 날짜가 영영 다시 조회되지 않는다 (AX-20261207-05 Codex 1)."""
+
+    def __init__(self, legs, interval_sec=None, max_attempts=None):
+        self.legs = list(legs)                      # [송장입력일 값, 배송일 값]
+        self.interval = RECON_INTERVAL_SEC if interval_sec is None else interval_sec
+        self.max_attempts = RECON_CHUNK_MAX_ATTEMPTS if max_attempts is None else max_attempts
+        self.pending = []                           # [{"leg", "d1", "d2", "attempts"}]
+        self.carry = []                             # 지난 주기에 포기한 조각 — 다음 주기 앞에 다시 넣는다
+        self.cycle_started = None
+        self.next_cycle_at = 0.0                    # 처음엔 바로 시작
+        self.done_ok = 0
+        self.given_up = []
+
+    def _refill(self, now, today):
+        fresh = [{"leg": leg, "d1": today + timedelta(days=s), "d2": today + timedelta(days=e), "attempts": 0}
+                 for (s, e) in recon_chunks() for leg in self.legs]
+        oldest_ok = today - timedelta(days=RECON_CARRY_MAX_AGE_DAYS)
+        carry = []
+        for c in self.carry:
+            if c["d2"] < oldest_ok:
+                log(f"[WARN] 재확인 조각 {c['d1']}~{c['d2']}({DATE_TYPE_LABELS.get(c['leg'], c['leg'])})은 "
+                    f"{RECON_CARRY_MAX_AGE_DAYS}일보다 오래돼 더 시도하지 않습니다 — 필요하면 수동 확인")
+                continue
+            if any(f["leg"] == c["leg"] and f["d1"] <= c["d1"] and c["d2"] <= f["d2"] for f in fresh):
+                continue                            # 새 주기 범위에 이미 들어 있음
+            carry.append({**c, "attempts": 0})
+        self.pending = carry + fresh                # 지난번 못 한 날짜부터
+        self.carry = []
+        self.cycle_started, self.done_ok, self.given_up = now, 0, []
+        log(f"[재확인] 새 주기 시작 — {RECON_START_OFFSET_DAYS}~{RECON_END_OFFSET_DAYS}일을 "
+            f"{RECON_CHUNK_DAYS}일씩 {len(fresh)}조각" + (f" + 지난 주기 못 한 {len(carry)}조각" if carry else "")
+            + f", 회차마다 최대 {RECON_CHUNKS_PER_ROUND}조각")
+
+    def take(self, now, n=None, today=None):
+        """이번 회차에 돌릴 조각(앞에서 n개). 대기열에서 빼지 않는다 — 결과는 finish로 알린다."""
+        if not self.pending and now >= self.next_cycle_at:
+            self._refill(now, today or datetime.now().date())
+        return list(self.pending[:RECON_CHUNKS_PER_ROUND if n is None else n])
+
+    @staticmethod
+    def offsets(item, today=None):
+        """실제 날짜 → 조회할 때의 상대 날짜(오늘 기준)."""
+        today = today or datetime.now().date()
+        return (item["d1"] - today).days, (item["d2"] - today).days
+
+    def finish(self, item, ok, now):
+        if item not in self.pending:
+            return
+        self.pending.remove(item)
+        if ok:
+            self.done_ok += 1
+        else:
+            item["attempts"] += 1
+            if item["attempts"] >= self.max_attempts:
+                self.given_up.append(item)
+                self.carry.append(item)
+                log(f"[WARN] 재확인 조각 {item['d1']}~{item['d2']}({DATE_TYPE_LABELS.get(item['leg'], item['leg'])}) "
+                    f"{item['attempts']}번 실패 — 이번 주기에서 빼고 다음 주기에 같은 날짜로 다시 시도합니다")
+            else:
+                self.pending.append(item)           # 뒤로 돌려 다른 조각 먼저
+        if not self.pending and self.cycle_started is not None:
+            self.next_cycle_at = self.cycle_started + self.interval
+            log(f"[재확인] 주기 끝 — 성공 {self.done_ok}조각, 포기 {len(self.given_up)}조각. "
+                f"다음 주기는 {datetime.fromtimestamp(self.next_cycle_at):%m-%d %H:%M} 이후")
+            self.cycle_started = None
+
+
 # 행사 기간에는 물량이 많아 다운로드 준비가 오래 걸릴 수 있어 최대 시도 횟수 제한을 두지 않음
 # (100%가 될 때까지 무한정 폴링. 상태창 로그로 계속 진행상황을 확인할 수 있음)
 SWAL_CONFIRM_TEXT = "확인했습니다"
@@ -641,8 +741,12 @@ def _parse_download_status(status_text):
     return lines[0], " / ".join(lines[1:])
 
 
-def poll_download_manager(driver, new_handle, request_click_time):
-    log(f"⑤ 다운로드관리자 새 창에서 진척도 폴링 시작 (최대 {DOWNLOAD_POLL_TIMEOUT_SEC // 60}분 대기)")
+LAST_DOWNLOAD_TIMED_OUT = False   # 직전 run_download_macro 실패가 '생성 대기 시간 초과'였는지 (AX-20261207-05 Codex 2)
+
+
+def poll_download_manager(driver, new_handle, request_click_time, timeout_sec=None):
+    timeout_sec = timeout_sec or DOWNLOAD_POLL_TIMEOUT_SEC
+    log(f"⑤ 다운로드관리자 새 창에서 진척도 폴링 시작 (최대 {timeout_sec // 60}분 대기)")
     log(f"    내 요청 클릭시각: {request_click_time:%Y-%m-%d %H:%M:%S} — "
         f"전용 계정 전제로 목록 맨 위 행을 내 요청으로 간주 (페이지 조건: '{EXPECTED_PAGE_TEXT}')")
     driver.switch_to.window(new_handle)
@@ -655,10 +759,12 @@ def poll_download_manager(driver, new_handle, request_click_time):
     while True:
         attempt += 1
         waited = time.monotonic() - poll_start
-        if waited >= DOWNLOAD_POLL_TIMEOUT_SEC:
+        if waited >= timeout_sec:
             # 모든 재시도(목록 없음·행 못 찾음·셀 못 읽음·처리중) 경로가 여기를 지나므로 어떤 상태든 상한에서 끊긴다
-            log(f"    ❌ 다운로드 대기 상한 {DOWNLOAD_POLL_TIMEOUT_SEC // 60}분 초과 "
+            log(f"    ❌ 다운로드 대기 상한 {timeout_sec // 60}분 초과 "
                 f"(요청시간={locked_reqtime_text}, {waited:.0f}초 경과) — 포기하고 다음 회차에서 다시 시도합니다.")
+            global LAST_DOWNLOAD_TIMED_OUT
+            LAST_DOWNLOAD_TIMED_OUT = True
             return False
         safe_click(driver, DLMGR_SEARCH_BUTTON)
         time.sleep(1.0)
@@ -772,7 +878,9 @@ def poll_download_manager(driver, new_handle, request_click_time):
 # ─────────────────────────────────────────
 #  실행 진입점
 # ─────────────────────────────────────────
-def run_download_macro(driver, date_type_value, status_text, start_offset_days, end_offset_days):
+def run_download_macro(driver, date_type_value, status_text, start_offset_days, end_offset_days, poll_timeout_sec=None):
+    global LAST_DOWNLOAD_TIMED_OUT
+    LAST_DOWNLOAD_TIMED_OUT = False
     main_handle = driver.current_window_handle
     t0 = time.time()
 
@@ -788,7 +896,7 @@ def run_download_macro(driver, date_type_value, status_text, start_offset_days, 
         return False
     t1 = time.time()
 
-    success = poll_download_manager(driver, new_handle, request_click_time)
+    success = poll_download_manager(driver, new_handle, request_click_time, poll_timeout_sec)
     t2 = time.time()
 
     # 새 창 닫고 원래 창으로 복귀
@@ -1057,6 +1165,7 @@ def run_forever():
     변경·보류처럼 송장입력일도 배송일도 안 바뀌는 상태 변화는 이 두 조회로는 못 잡으므로,
     RECON_INTERVAL_SEC마다 한 번씩 오래된(어제~3주 전) '송장' 대기 건의 현재 상태를
     다시 훑는 재확인 조회를 세 번째로 추가한다(2026-09-01 재도입).
+    2026-12-07부터 재확인은 며칠 단위 조각으로 나눠 회차마다 몇 개씩만 돈다(ReconQueue).
 
     이 매크로는 URL로 새로 접속하는 코드가 없다 (보안코드가 매번 바뀌어 로그인 자동화가
     안 되므로, 사람이 미리 로그인해둔 디버그 크롬 탭을 계속 재사용하는 구조). 그래서 탭/창이
@@ -1071,12 +1180,13 @@ def run_forever():
     consecutive_reconnect_failures = 0
     consecutive_menu_nav_failures = 0
     round_no = 0
-    last_recon_time = 0   # 아직 한 번도 재확인 안 함 -> 기준선 설정 끝나면 곧바로 1회 실행됨
+    # 오래된 잔여 재확인은 조각 대기열로 — 기준선 설정이 끝나면 곧바로 첫 주기가 시작된다 (2026-12-07)
+    recon = ReconQueue([DATE_TYPE_VALUE_INVOICE, DATE_TYPE_VALUE_DELIVERY])
     while True:
         round_no += 1
-        recon_started = False  # 재확인 조회를 실제로 시작했는지 — 시작 못 했으면 재확인 일정을 미루지 않는다
+        in_flight = None   # 지금 돌고 있는 재확인 조각 — 예외로 끝나면 실패로 기록
         baseline_mode = not os.path.exists(BASELINE_FLAG_FILE)
-        is_recon_round = (not baseline_mode) and (time.time() - last_recon_time >= RECON_INTERVAL_SEC)
+        recon_items = [] if baseline_mode else recon.take(time.time())
 
         if baseline_mode:
             passes = [(DATE_TYPE_VALUE_INVOICE, STATUS_OPTION_TEXT_BASELINE,
@@ -1089,18 +1199,10 @@ def run_forever():
                 (DATE_TYPE_VALUE_DELIVERY, STATUS_OPTION_TEXT_NORMAL,
                  NORMAL_START_OFFSET_DAYS, NORMAL_END_OFFSET_DAYS),
             ]
-            if is_recon_round:
-                # ⚠️ 2026-09-16: 송장입력일 레그 하나만 있어서, 송장입력일과 배송일이
-                # 며칠 벌어지는 주문(예: 송장 8/29, 실배송 9/3)이 계속 누락되는 게 실측
-                # 확인됨(WMS엔 배송완료로 있는데 우리 DB엔 12건 넘게 영구히 '송장' 상태로
-                # 멈춰있었음 — 배송일 기준으로 검색하면 바로 잡히는데 재확인이 그 조건을
-                # 아예 안 써서 놓치고 있었음). 평소 회차처럼 배송일 레그도 추가.
-                passes.append((DATE_TYPE_VALUE_INVOICE, STATUS_OPTION_TEXT_NORMAL,
-                                RECON_START_OFFSET_DAYS, RECON_END_OFFSET_DAYS))
-                passes.append((DATE_TYPE_VALUE_DELIVERY, STATUS_OPTION_TEXT_NORMAL,
-                                RECON_START_OFFSET_DAYS, RECON_END_OFFSET_DAYS))
-                log(f"===== {round_no}회차 시작 (오래된 잔여 재확인 포함: 송장입력일+배송일 "
-                    f"{RECON_START_OFFSET_DAYS}~{RECON_END_OFFSET_DAYS}일) =====")
+            if recon_items:
+                desc = ", ".join(f"{DATE_TYPE_LABELS.get(i['leg'], i['leg'])} {i['d1']:%m-%d}~{i['d2']:%m-%d}"
+                                 for i in recon_items)
+                log(f"===== {round_no}회차 시작 (재확인 조각 포함: {desc} / 남은 조각 {len(recon.pending)}) =====")
             else:
                 log(f"===== {round_no}회차 시작 =====")
 
@@ -1121,39 +1223,52 @@ def run_forever():
                     raise
                 log(f"[WARN] 복구 새로고침 중 오류 — 이번 회차는 그대로 진행합니다: "
                     f"{type(refresh_err).__name__}: {refresh_err}")
-            round_success = True
-            for pass_no, (date_type_value, status_text, start_off, end_off) in enumerate(passes):
+            normal_ok = True
+            for date_type_value, status_text, start_off, end_off in passes:
                 label = DATE_TYPE_LABELS.get(date_type_value, date_type_value)
                 log(f"  --- {label} 기준 조회 ---")
-                # 3·4번째가 오래된 잔여 재확인 조회(송장입력일·배송일). 마지막 재확인 조회까지 시작해야
-                # 재확인을 '했다'고 본다 — 3번째가 실패해 4번째(배송일)를 못 돌았는데 일정을 3.5일 미루면
-                # 배송일 재확인이 그만큼 빠진다 (AX-20261017-01 Codex 지적).
-                if is_recon_round and pass_no == len(passes) - 1:
-                    recon_started = True
                 ok = run_download_macro(driver, date_type_value, status_text, start_off, end_off)
-                round_success = round_success and ok
+                normal_ok = normal_ok and ok
                 if not ok:
                     # 어떤 오류든 남은 조회를 계속하지 않고 회차를 끝낸다 → 다음 회차 전에
                     # '첫 페이지(WMS 탭)만 남기고 새로고침' 후 새로 시작 (2026-10-16 사용자 방침)
                     log("    이 조회가 실패해 회차를 여기서 끝냅니다 — 다음 회차 전에 WMS 탭만 남기고 새로고침합니다.")
                     break
+            recon_ok, recon_page_error = True, False
+            if normal_ok:
+                for item in recon_items:
+                    label = DATE_TYPE_LABELS.get(item["leg"], item["leg"])
+                    start_off, end_off = ReconQueue.offsets(item)
+                    log(f"  --- 재확인 {label} {item['d1']:%m-%d}~{item['d2']:%m-%d} ---")
+                    in_flight = item
+                    ok = run_download_macro(driver, item["leg"], STATUS_OPTION_TEXT_NORMAL,
+                                            start_off, end_off, RECON_POLL_TIMEOUT_SEC)
+                    in_flight = None
+                    recon.finish(item, ok, time.time())
+                    if not ok:
+                        recon_ok = False
+                        recon_page_error = not LAST_DOWNLOAD_TIMED_OUT
+                        log("    재확인 조각이 실패해 남은 조각은 다음 회차로 미룹니다 (평소 수집은 정상)."
+                            + (" 생성 시간 초과가 아닌 오류라 다음 회차 전에 새로고침합니다." if recon_page_error else ""))
+                        break
             consecutive_reconnect_failures = 0
             consecutive_menu_nav_failures = 0
-            refresher.record_round(round_success)
-            if round_success:
-                log("[DONE] 다운로드 매크로 정상 완료")
+            # 새로고침·간격 늘리기는 평소 조회 결과로만 판단 — 재확인 조각이 느려서 실패한 것까지
+            # '페이지 이상'으로 보면 평소 수집 간격이 600초로 늘어난다 (2026-12-07 실측)
+            # 단, 재확인이 생성 시간 초과가 아닌 이유(팝업·창 오류 등)로 실패했으면 페이지 복구가 필요할 수 있어
+            # 실패로 기록해 다음 회차 전에 새로고침한다 (AX-20261207-05 Codex 2)
+            refresher.record_round(normal_ok and not recon_page_error)
+            if normal_ok:
+                log("[DONE] 다운로드 매크로 정상 완료" + ("" if recon_ok else " (재확인 조각 1개 실패 — 다음 회차에 다시 시도)"))
                 if baseline_mode:
                     with open(BASELINE_FLAG_FILE, "w", encoding="utf-8") as f:
                         f.write(datetime.now().isoformat())
                     log(f"기준선 설정 완료 표시 파일 생성: {BASELINE_FLAG_FILE}")
             else:
                 log("[FAIL] 다운로드 매크로 비정상 종료")
-            if is_recon_round and recon_started:
-                # 실패했더라도(round_success=False) 다음 재확인까지는 그대로 INTERVAL만큼
-                # 기다린다 — 매 회차마다 재시도하면 예전처럼 부하가 다시 쌓이는 문제로
-                # 돌아가므로, 실패는 다음 재확인 때 다시 훑히는 걸로 충분하다고 본다.
-                last_recon_time = time.time()
         except Exception as e:
+            if in_flight is not None:
+                recon.finish(in_flight, False, time.time())
             if _is_dead_session_error(e):
                 refresher.record_dead_session()
                 # 창/세션이 죽은 케이스는 스택트레이스 도배 없이 짧게만 남긴다 (반복 발생 시 로그가
@@ -1190,12 +1305,6 @@ def run_forever():
                 consecutive_menu_nav_failures = 0
                 log(f"[ERR] {round_no}회차 오류 발생: {e}")
                 log(traceback.format_exc())
-
-            if is_recon_round and recon_started:
-                # 예외로 끝났어도(재확인 조회를 시작했다면) "시도했다"로 치고 다음 INTERVAL까지 미룬다 —
-                # 그대로 두면 재연결/메뉴진입 실패가 반복될 때마다 매 회차 재확인을 또
-                # 끼워 넣으려 해서 정상 회차 부하까지 계속 키우게 된다.
-                last_recon_time = time.time()
 
         interval = EXHAUSTED_LOOP_INTERVAL_SEC if refresher.exhausted else LOOP_INTERVAL_SEC
         if refresher.exhausted:

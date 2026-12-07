@@ -281,16 +281,17 @@ class _Stop(BaseException):
 class RunForeverWiring(unittest.TestCase):
     """실제 run_forever 루프: 다운로드 결과 순서에 따라 새로고침이 언제 일어나는지."""
 
-    def run_loop(self, outcomes, n_rounds, driver=None, recon=False, calls=None, recon_first_only=False):
+    def run_loop(self, outcomes, n_rounds, driver=None, recon=False, calls=None):
         logs, driver = [], driver or FakeDriver()
         results = iter(outcomes)
 
         def fake_download(*a):
             if calls is not None:
-                calls.append(a[1:])  # (date_type, status, start, end)
+                calls.append(a[1:5])  # (date_type, status, start, end)
             r = next(results)
             if isinstance(r, BaseException):
                 raise r
+            m.LAST_DOWNLOAD_TIMED_OUT = not r     # 이 시험들의 실패는 '생성 시간 초과'로 본다
             return r
 
         sleeps = {"n": 0}
@@ -304,7 +305,7 @@ class RunForeverWiring(unittest.TestCase):
              mock.patch.object(m, "_connect_driver", return_value=driver), \
              mock.patch.object(m, "run_download_macro", side_effect=fake_download), \
              mock.patch.object(m.os.path, "exists", return_value=True), \
-             mock.patch.object(m, "RECON_INTERVAL_SEC", 0 if recon else (100 if recon_first_only else 10 ** 9)), \
+             mock.patch.object(m, "RECON_CHUNKS_PER_ROUND", 2 if recon else 0), \
              mock.patch.object(m.time, "time", return_value=10 ** 6), \
              mock.patch.object(m.time, "sleep", side_effect=fake_sleep), \
              mock.patch.object(m.PageRefresher, "_wait_wms_ready", return_value=True):
@@ -338,8 +339,8 @@ class RunForeverWiring(unittest.TestCase):
         # 1회차 첫 조회 실패 → 회차 즉시 종료(AX-20261017-01) → 2회차 시작 전 새로고침이 오류 → 2회차 조회는 계속
         driver, logs = self.run_loop(outcomes, n_rounds=2, driver=BadRefreshDriver(), recon=True, calls=calls)
         self.assertTrue(any("복구 새로고침 중 오류" in s for s in logs))
-        self.assertEqual(len(calls), 5)  # 1회차 1개(실패로 중단) + 2회차 재확인 포함 4개
-        self.assertIn(m.RECON_START_OFFSET_DAYS, [c[2] for c in calls[1:]])
+        self.assertEqual(len(calls), 5)  # 1회차 1개(실패로 중단) + 2회차 평소 2개 + 재확인 조각 2개
+        self.assertEqual(calls[3][2:], (-3, -1))  # 최근 조각부터
 
     def test_round_starts_on_wms_tab_even_if_focus_left_on_manager(self):
         # 이전 회차가 다운로드관리자 창에 초점을 남겼어도 다음 회차는 WMS 탭에서 시작
@@ -363,7 +364,7 @@ class RunForeverWiring(unittest.TestCase):
              mock.patch.object(m, "_connect_driver", return_value=driver), \
              mock.patch.object(m, "run_download_macro", side_effect=fake_download), \
              mock.patch.object(m.os.path, "exists", return_value=True), \
-             mock.patch.object(m, "RECON_INTERVAL_SEC", 10 ** 9), \
+             mock.patch.object(m, "RECON_CHUNKS_PER_ROUND", 0), \
              mock.patch.object(m.time, "time", return_value=10 ** 6), \
              mock.patch.object(m.time, "sleep", side_effect=fake_sleep):
             with self.assertRaises(_Stop):
@@ -385,7 +386,7 @@ class RunForeverWiring(unittest.TestCase):
              mock.patch.object(m, "_connect_driver", return_value=driver), \
              mock.patch.object(m, "run_download_macro", return_value=False), \
              mock.patch.object(m.os.path, "exists", return_value=True), \
-             mock.patch.object(m, "RECON_INTERVAL_SEC", 10 ** 9), \
+             mock.patch.object(m, "RECON_CHUNKS_PER_ROUND", 0), \
              mock.patch.object(m.time, "time", return_value=10 ** 6), \
              mock.patch.object(m.time, "sleep", side_effect=fake_sleep), \
              mock.patch.object(m.PageRefresher, "_wait_wms_ready", return_value=True):
@@ -402,21 +403,70 @@ class RunForeverWiring(unittest.TestCase):
         self.assertEqual(len(calls), 3)  # 1회차: 첫 조회 실패로 1개만 / 2회차: 새로고침 후 2개
         self.assertEqual(driver.refreshes, ["W"])
 
-    def test_recon_not_deferred_if_recon_passes_never_started(self):
-        # 정상 조회에서 실패해 재확인 조회를 시작도 못 했으면, 다음 회차에 재확인을 다시 넣는다
+    def test_recon_chunks_skipped_when_normal_fails_and_kept(self):
+        # 평소 조회가 실패하면 재확인 조각은 돌리지 않고, 시도로 치지도 않는다
         calls = []
-        self.run_loop([False] + [True] * 10, n_rounds=2, recon=False, calls=calls, recon_first_only=True)
-        recon_offsets = [c for c in calls if c[2] == m.RECON_START_OFFSET_DAYS]
-        self.assertEqual(len(recon_offsets), 2)  # 2회차에 재확인(송장입력일·배송일) 실행됨
+        self.run_loop([False] + [True] * 10, n_rounds=2, recon=True, calls=calls)
+        self.assertEqual([c[2:] for c in calls], [(0, 0), (0, 0), (0, 0), (-3, -1), (-3, -1)])
 
-    def test_recon_not_deferred_if_last_recon_pass_never_started(self):
-        # AX-20261017-01 Codex 지적: 3번째(송장입력일 재확인)가 실패해 4번째(배송일 재확인)를 못 돌았으면
-        # 재확인 일정을 미루지 않고 다음 회차에 재확인 두 조회를 다시 넣는다
+    def test_recon_chunk_failure_does_not_fail_round_or_backoff(self):
+        # 2026-12-07: 느린 재확인 조각 실패가 평소 수집을 '실패'로 만들어 새로고침·600초 간격을 부르면 안 된다
         calls = []
-        # 1회차: 평소 2개 성공 → 재확인 1번째 실패(회차 종료) / 2회차: 4개 모두
-        self.run_loop([True, True, False] + [True] * 10, n_rounds=2, calls=calls, recon_first_only=True)
-        recon_calls = [c for c in calls if c[2] == m.RECON_START_OFFSET_DAYS]
-        self.assertEqual(len(recon_calls), 3)  # 1회차 1개(실패) + 2회차 2개
+        outcomes = ([True, True, False] * 6)  # 매 회차: 평소 2개 성공 + 첫 재확인 조각 실패
+        driver, logs = self.run_loop(outcomes, n_rounds=6, recon=True, calls=calls)
+        self.assertEqual(driver.refreshes, [])
+        self.assertTrue(any("[DONE]" in s and "재확인 조각 1개 실패" in s for s in logs))
+        self.assertFalse(any("회차 간격을" in s for s in logs))
+        # 실패한 조각은 뒤로 돌아가 다른 조각이 먼저 돈다
+        recon_calls = [c for c in calls if c[2] != 0]
+        self.assertEqual(recon_calls[0][2:], (-3, -1))
+        self.assertNotEqual(recon_calls[1][:1] + recon_calls[1][2:], recon_calls[0][:1] + recon_calls[0][2:])
+
+    def test_recon_page_error_schedules_refresh_but_timeout_does_not(self):
+        # Codex 2: 재확인이 팝업·창 오류로 실패하면 다음 회차 전에 새로고침, 생성 시간 초과면 안 함
+        def make(timed_out):
+            seq = iter([True, True, False] + [True] * 20)
+
+            def dl(*a):
+                r = next(seq)
+                m.LAST_DOWNLOAD_TIMED_OUT = (not r) and timed_out
+                return r
+            return dl
+        for timed_out, expect in ((True, []), (False, ["W"])):
+            driver = FakeDriver()
+            sleeps = {"n": 0}
+
+            def fake_sleep(_s):
+                sleeps["n"] += 1
+                if sleeps["n"] >= 2:
+                    raise _Stop
+            with mock.patch.object(m, "log"), \
+                 mock.patch.object(m, "_connect_driver", return_value=driver), \
+                 mock.patch.object(m, "run_download_macro", side_effect=make(timed_out)), \
+                 mock.patch.object(m.os.path, "exists", return_value=True), \
+                 mock.patch.object(m.time, "time", return_value=10 ** 6), \
+                 mock.patch.object(m.time, "sleep", side_effect=fake_sleep), \
+                 mock.patch.object(m.PageRefresher, "_wait_wms_ready", return_value=True):
+                with self.assertRaises(_Stop):
+                    m.run_forever()
+            self.assertEqual(driver.refreshes, expect, f"timed_out={timed_out}")
+
+    def test_recon_timeout_is_shorter(self):
+        seen = []
+
+        def fake_download(*a):
+            seen.append(a[5] if len(a) > 5 else None)
+            return True
+        with mock.patch.object(m, "log"), \
+             mock.patch.object(m, "_connect_driver", return_value=FakeDriver()), \
+             mock.patch.object(m, "run_download_macro", side_effect=fake_download), \
+             mock.patch.object(m.os.path, "exists", return_value=True), \
+             mock.patch.object(m.time, "time", return_value=10 ** 6), \
+             mock.patch.object(m.time, "sleep", side_effect=_Stop):
+            with self.assertRaises(_Stop):
+                m.run_forever()
+        self.assertEqual(seen, [None, None, m.RECON_POLL_TIMEOUT_SEC, m.RECON_POLL_TIMEOUT_SEC])
+
 
     def test_exhausted_interval_env_validation(self):
         # 모듈 reload는 표준출력 래핑을 다시 해서 테스트 러너를 망가뜨리므로 계산 함수만 검증한다
@@ -428,6 +478,86 @@ class RunForeverWiring(unittest.TestCase):
         err = m.WebDriverException("no such window: target window already closed")
         driver, _ = self.run_loop([err, True, True, True, True], n_rounds=3)
         self.assertEqual(driver.refreshes, [])
+
+
+class ReconQueueTest(unittest.TestCase):
+    INV, DEL = "inv", "del"
+    from datetime import date as _date
+    D = _date(2026, 12, 7)
+
+    def setUp(self):
+        p = mock.patch.object(m, "log")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_chunks_newest_first_cover_range(self):
+        self.assertEqual(m.recon_chunks(-21, -1, 3)[:2], [(-3, -1), (-6, -4)])
+        self.assertEqual(m.recon_chunks(-21, -1, 3)[-1], (-21, -19))
+        self.assertEqual(m.recon_chunks(-10, -1, 4), [(-4, -1), (-8, -5), (-10, -9)])
+        days = sorted(d for s, e in m.recon_chunks(-21, -1, 5) for d in range(s, e + 1))
+        self.assertEqual(days, list(range(-21, 0)))
+
+    def test_chunks_fixed_to_real_dates(self):
+        from datetime import date
+        q = m.ReconQueue([self.INV], interval_sec=100)
+        item = q.take(0, 1, today=self.D)[0]
+        self.assertEqual((item["d1"], item["d2"]), (date(2026, 12, 4), date(2026, 12, 6)))
+        # 다음 날 돌려도 같은 실제 날짜를 조회하도록 상대 날짜를 다시 계산
+        self.assertEqual(m.ReconQueue.offsets(item, today=date(2026, 12, 8)), (-4, -2))
+
+    def test_cycle_then_wait_interval(self):
+        q = m.ReconQueue([self.INV, self.DEL], interval_sec=100, max_attempts=3)
+        with mock.patch.object(m, "RECON_CHUNK_DAYS", 7):          # 3조각 × 2기준 = 6
+            first = q.take(0, 2, today=self.D)
+            self.assertEqual([(i["leg"], i["d2"].day) for i in first], [("inv", 6), ("del", 6)])
+            t = 0
+            while q.pending:
+                for i in q.take(t, 2, today=self.D):
+                    q.finish(i, True, t)
+                t += 10
+        self.assertEqual(q.done_ok, 6)
+        self.assertEqual(q.take(50, 2, today=self.D), [])           # 주기 시작 0 + 100 전에는 쉬기
+        self.assertEqual(len(q.take(100, 2, today=self.D)), 2)      # 이후 새 주기
+
+    def test_given_up_chunk_retried_next_cycle_with_same_dates(self):
+        # Codex 1: 12-07 주기의 가장 오래된 조각(11-16~11-18)을 포기하면 12-11 주기에 같은 날짜로 다시 시도
+        from datetime import date
+        q = m.ReconQueue([self.INV], interval_sec=100, max_attempts=1)
+        with mock.patch.object(m, "RECON_CHUNK_DAYS", 3):
+            t = 0
+            while q.pending or t == 0:
+                for i in q.take(t, 7, today=self.D):
+                    q.finish(i, i["d1"] != date(2026, 11, 16), t)
+                t += 1
+            self.assertEqual([(c["d1"], c["d2"]) for c in q.carry], [(date(2026, 11, 16), date(2026, 11, 18))])
+            nxt = q.take(100, 1, today=date(2026, 12, 11))[0]
+        self.assertEqual((nxt["d1"], nxt["d2"]), (date(2026, 11, 16), date(2026, 11, 18)))
+        self.assertEqual(m.ReconQueue.offsets(nxt, today=date(2026, 12, 11)), (-25, -23))
+
+    def test_too_old_carry_dropped(self):
+        from datetime import date, timedelta
+        q = m.ReconQueue([self.INV], interval_sec=100)
+        q.carry = [{"leg": self.INV, "d1": self.D - timedelta(days=90), "d2": self.D - timedelta(days=88), "attempts": 3}]
+        q.take(0, 1, today=self.D)
+        self.assertFalse(any(i["d1"] == self.D - timedelta(days=90) for i in q.pending))
+
+    def test_failed_chunk_retried_later_then_given_up(self):
+        q = m.ReconQueue([self.INV], interval_sec=100, max_attempts=2)
+        with mock.patch.object(m, "RECON_CHUNK_DAYS", 21):          # 조각 1개
+            item = q.take(0, 1, today=self.D)[0]
+            q.finish(item, False, 0)
+            self.assertEqual(q.take(1, 1, today=self.D), [item])    # 다시 시도
+            q.finish(item, False, 1)
+        self.assertEqual(q.pending, [])
+        self.assertEqual(len(q.given_up), 1)
+        self.assertEqual(q.next_cycle_at, 100)
+
+    def test_failed_chunk_goes_behind_others(self):
+        q = m.ReconQueue([self.INV, self.DEL], interval_sec=100)
+        a, b = q.take(0, 2, today=self.D)
+        q.finish(a, False, 0)
+        self.assertIs(q.pending[-1], a)
+        self.assertIs(q.take(0, 1, today=self.D)[0], b)
 
 
 class TitledDriver(FakeDriver):
@@ -527,7 +657,7 @@ class WmsWindowSelection(unittest.TestCase):
         with mock.patch.object(m, "_connect_driver", return_value=driver), \
              mock.patch.object(m, "run_download_macro", side_effect=fake_download), \
              mock.patch.object(m.os.path, "exists", return_value=True), \
-             mock.patch.object(m, "RECON_INTERVAL_SEC", 10 ** 9), \
+             mock.patch.object(m, "RECON_CHUNKS_PER_ROUND", 0), \
              mock.patch.object(m.time, "time", return_value=10 ** 6), \
              mock.patch.object(m.time, "sleep", side_effect=_Stop):
             with self.assertRaises(_Stop):
@@ -553,7 +683,7 @@ class WmsWindowSelection(unittest.TestCase):
         with mock.patch.object(m, "_connect_driver", return_value=driver), \
              mock.patch.object(m, "run_download_macro", side_effect=fake_download), \
              mock.patch.object(m.os.path, "exists", return_value=True), \
-             mock.patch.object(m, "RECON_INTERVAL_SEC", 10 ** 9), \
+             mock.patch.object(m, "RECON_CHUNKS_PER_ROUND", 0), \
              mock.patch.object(m.time, "time", return_value=10 ** 6), \
              mock.patch.object(m.time, "sleep", side_effect=fake_sleep), \
              mock.patch.object(m.PageRefresher, "_wait_wms_ready", return_value=True):

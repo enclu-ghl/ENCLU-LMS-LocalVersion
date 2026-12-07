@@ -53,3 +53,5 @@ _local_db/*.sql
 
 # 전환 직전 캐시 백업 등 임시 산출물
 *.before_cutover
+_local_db/*_state.json
+_local_db/*.tmp
