@@ -203,7 +203,7 @@ $DbPw = $null
 if ($missingEnv.Count -gt 0 -or $Dump -or $PgBin) {
     $existing = $envFiles.Keys | Where-Object { Test-Path $_ } | Select-Object -First 1
     $m = $null
-    if ($existing) { $m = Select-String -Path $existing -Pattern '^(DATABASE_URL|LOCAL_DB_URL)=postgresql://[^:]+:([^@]*)@localhost' | Select-Object -First 1 }
+    if ($existing) { $m = Select-String -Path $existing -Pattern '^(DATABASE_URL|LOCAL_DB_URL)=postgresql:/{2}[^:]+:([^@]*)@localhost' | Select-Object -First 1 }
     if ($m) { $DbPw = [uri]::UnescapeDataString($m.Matches[0].Groups[2].Value) }
     elseif ($env:ENCLU_SETUP_DB_PW) { $DbPw = $env:ENCLU_SETUP_DB_PW }   # 자동 실행·시험용
     elseif ($missingEnv.Count -gt 0 -or $Dump) {
