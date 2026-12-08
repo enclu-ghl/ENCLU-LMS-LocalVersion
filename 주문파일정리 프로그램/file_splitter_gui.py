@@ -442,22 +442,82 @@ def add_amazon_url(hscode, asin, url):
         """), {"h": hscode, "a": asin, "u": url})
 
 
-def update_amazon_url(old_hscode, new_hscode, asin, url):
+def update_amazon_url(old_hscode, new_hscode, asin, url, expect=None):
+    """expect=(asin, url): 선택할 때 본 값 — DB가 그 사이 바뀌었으면 고치지 않는다(다른 PC 수정 덮어쓰기 방지)."""
+    sql = ("UPDATE fs_amazon_url_map SET hscode=:new_h, asin=:a, url=:u, updated_at=NOW() WHERE hscode=:old_h")
+    params = {"new_h": new_hscode, "a": asin, "u": url, "old_h": old_hscode}
+    if expect is not None:
+        sql += " AND COALESCE(asin, '') = :ea AND COALESCE(url, '') = :eu"
+        params.update(ea=expect[0], eu=expect[1])
     with get_engine().begin() as conn:
-        conn.execute(text("""
-            UPDATE fs_amazon_url_map SET hscode=:new_h, asin=:a, url=:u, updated_at=NOW()
-            WHERE hscode=:old_h
-        """), {"new_h": new_hscode, "a": asin, "u": url, "old_h": old_hscode})
+        res = conn.execute(text(sql), params)
+    return res.rowcount      # 0이면 다른 PC에서 먼저 지웠거나 바꾼 것
 
 
 def delete_amazon_url(hscode):
     with get_engine().begin() as conn:
-        conn.execute(text("DELETE FROM fs_amazon_url_map WHERE hscode=:h"), {"h": hscode})
+        res = conn.execute(text("DELETE FROM fs_amazon_url_map WHERE hscode=:h"), {"h": hscode})
+    return res.rowcount
 
 
 def delete_all_amazon_urls():
     with get_engine().begin() as conn:
         conn.execute(text("DELETE FROM fs_amazon_url_map"))
+
+
+# ── ASIN·URL 입력 보조 (AX-20261208-02) ──
+# 등록된 URL의 대부분이 공통 앞부분 + ASIN 구조(2026-12-08 실측)라 ASIN만 넣으면 URL을 만들어 준다.
+AMAZON_DP_PREFIX = "https://www.amazon.co.jp/dp/"
+_ASIN_RE = re.compile(r"[A-Z0-9]{10}")
+_ASIN_IN_URL_RE = re.compile(r"/(?:dp|gp/product)/([A-Za-z0-9]{10})(?![A-Za-z0-9])")
+
+
+def normalize_asin(asin):
+    return (asin or "").strip().upper()
+
+
+def is_valid_asin(asin):
+    return bool(_ASIN_RE.fullmatch(asin or ""))
+
+
+def amazon_url_for(asin):
+    """ASIN이 영문 대문자·숫자 10자리면 표준 URL, 아니면 None."""
+    a = normalize_asin(asin)
+    return AMAZON_DP_PREFIX + a if is_valid_asin(a) else None
+
+
+def asin_from_url(url):
+    """URL의 /dp/ 또는 /gp/product/ 뒤 10자리 ASIN. 더 길게 이어지면 잘라 읽지 않는다."""
+    m = _ASIN_IN_URL_RE.search(url or "")
+    return m.group(1).upper() if m else None
+
+
+def amazon_format_warnings(asin, url):
+    """저장 전에 보여 줄 경고 문구 목록(막지는 않는다)."""
+    a, u, out = normalize_asin(asin), (url or "").strip(), []
+    if a and not is_valid_asin(a):
+        out.append(f"ASIN '{a}'이(가) 영문 대문자·숫자 10자리 형식이 아닙니다.")
+    ua = asin_from_url(u)
+    if a and ua and ua != a:
+        out.append(f"URL 속 ASIN({ua})이 ASIN 칸({a})과 다릅니다.")
+    return out
+
+
+def fill_missing_amazon_urls(rows):
+    """엑셀 행 [{hscode, asin, url}] — URL이 비고 ASIN이 맞으면 표준 URL을 채운다.
+    반환 (새 행 목록, 채운 수, 형식이 틀린 ASIN이 있는 행 위치 목록)."""
+    out, filled, invalid = [], 0, []
+    for i, r in enumerate(rows):
+        r = dict(r)
+        a = normalize_asin(r.get("asin"))
+        r["asin"] = a
+        if a and not is_valid_asin(a):
+            invalid.append(i)
+        if not (r.get("url") or "").strip() and is_valid_asin(a):
+            r["url"] = AMAZON_DP_PREFIX + a
+            filled += 1
+        out.append(r)
+    return out, filled, invalid
 
 
 def bulk_upsert_amazon_urls(rows, chunk_size=500):
@@ -1728,6 +1788,11 @@ class AmazonUrlTab(ttk.Frame):
         super().__init__(parent, padding=16)
         self.on_change = on_change
         self.url_map = []
+        self._sel_hscode = None      # 입력칸에 띄운 행 — 폴링 재선택과 실제 클릭을 구분하는 기준
+        self._setting = False        # 프로그램이 칸 값을 바꾸는 중(자동 채움 되먹임 방지)
+        self._last_auto_url = ""     # 마지막으로 자동으로 채운 URL — 이 값이면 ASIN을 따라 바뀐다
+        self._auto_asin = ""         # URL에서 읽어 자동으로 채운 ASIN — 이 값이면 URL을 따라 바뀐다
+        self._sel_orig = None        # 선택할 때 본 (asin, url) — 수정 저장 때 DB와 비교
 
         ttk.Label(self, text="🔗 아마존 URL 목록 (HSCODE / ASIN / URL)", font=("맑은 고딕", 12, "bold")).pack(anchor="w")
         ttk.Label(
@@ -1750,10 +1815,13 @@ class AmazonUrlTab(ttk.Frame):
         scrollbar.pack(side="right", fill="y")
         self.tree.config(yscrollcommand=scrollbar.set)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        self.tree.bind("<Button-1>", self._on_tree_click, add="+")
+        self.tree.bind("<Escape>", lambda e: self.clear_form())
 
         ttk.Label(
-            self, text="✏️ 수정하려면: 목록에서 항목 선택 → 아래 칸의 값을 고침 → '선택 수정' 클릭(별도 저장 버튼 없음)",
-            foreground="#B26A00", font=("맑은 고딕", 8, "bold")
+            self, text="✏️ 수정: 목록에서 항목 선택 → 아래 칸을 고침 → '선택 수정'  ·  ➕ 새 코드: '새로 입력'(또는 Esc·목록 빈 곳 클릭) → 입력 → '추가'\n"
+                       "🔗 ASIN만 넣으면 URL이 자동으로 채워집니다(" + AMAZON_DP_PREFIX + "ASIN). URL을 붙여 넣으면 ASIN을 읽어 채웁니다.",
+            foreground="#B26A00", font=("맑은 고딕", 8, "bold"), justify="left"
         ).pack(anchor="w", pady=(6, 0))
         form = ttk.Frame(self)
         form.pack(fill="x", pady=(4, 4))
@@ -1761,19 +1829,27 @@ class AmazonUrlTab(ttk.Frame):
         row_a.pack(fill="x", pady=2)
         ttk.Label(row_a, text="HSCODE", width=8).pack(side="left")
         self.hscode_var = tk.StringVar()
-        ttk.Entry(row_a, textvariable=self.hscode_var, width=16).pack(side="left", padx=(0, 12))
+        entries = [ttk.Entry(row_a, textvariable=self.hscode_var, width=16)]
+        entries[-1].pack(side="left", padx=(0, 12))
         ttk.Label(row_a, text="ASIN", width=6).pack(side="left")
         self.asin_var = tk.StringVar()
-        ttk.Entry(row_a, textvariable=self.asin_var, width=16).pack(side="left")
+        entries.append(ttk.Entry(row_a, textvariable=self.asin_var, width=16))
+        entries[-1].pack(side="left")
 
         row_b = ttk.Frame(form)
         row_b.pack(fill="x", pady=2)
         ttk.Label(row_b, text="URL", width=8).pack(side="left")
         self.url_var = tk.StringVar()
-        ttk.Entry(row_b, textvariable=self.url_var).pack(side="left", fill="x", expand=True)
+        entries.append(ttk.Entry(row_b, textvariable=self.url_var))
+        entries[-1].pack(side="left", fill="x", expand=True)
+        for en in entries:
+            en.bind("<Escape>", lambda e: self.clear_form())
+        self.asin_var.trace_add("write", self._on_asin_change)
+        self.url_var.trace_add("write", self._on_url_change)
 
         btn_row = ttk.Frame(self)
         btn_row.pack(fill="x", pady=(6, 4))
+        ttk.Button(btn_row, text="🆕 새로 입력", command=self.clear_form).pack(side="left", fill="x", expand=True, padx=(0, 4))
         ttk.Button(btn_row, text="➕ 추가", command=self.add_entry).pack(side="left", fill="x", expand=True, padx=(0, 4))
         ttk.Button(btn_row, text="✏️ 선택 수정", command=self.update_selected).pack(side="left", fill="x", expand=True, padx=(0, 4))
         ttk.Button(btn_row, text="🗑️ 선택 삭제", command=self.delete_selected).pack(side="left", fill="x", expand=True)
@@ -1796,11 +1872,8 @@ class AmazonUrlTab(ttk.Frame):
         self._refresh_tree()
 
     def _refresh_tree(self):
-        # BatchTab과 동일한 이유(5초 폴링이 선택을 풀어버림)로 선택된 HSCODE를
-        # 기억했다가 재선택한다 — 자세한 배경은 BatchTab._refresh_tree 주석 참고.
-        sel = self.tree.selection()
-        selected_hscode = self.tree.item(sel[0], "values")[0] if sel else None
-
+        # 5초 폴링이 목록을 다시 그려도 입력칸에 띄운 행(_sel_hscode)을 다시 선택만 한다.
+        # 이때 늦게 도착하는 <<TreeviewSelect>>는 on_select가 같은 코드라 무시 → 입력 중인 값이 안 덮인다.
         self.tree.unbind("<<TreeviewSelect>>")
         try:
             self.tree.delete(*self.tree.get_children())
@@ -1808,62 +1881,171 @@ class AmazonUrlTab(ttk.Frame):
             for u in self.url_map:
                 hscode = u.get("hscode", "")
                 item_id = self.tree.insert("", "end", values=(hscode, u.get("asin", ""), u.get("url", "")))
-                if selected_hscode is not None and hscode == selected_hscode:
+                if self._sel_hscode is not None and hscode == self._sel_hscode:
                     reselect_id = item_id
             if reselect_id is not None:
                 self.tree.selection_set(reselect_id)
                 self.tree.see(reselect_id)
+                _, asin, url = self.tree.item(reselect_id, "values")
+                if self._sel_orig is not None and (asin, url) != self._sel_orig:
+                    # 다른 PC에서 바뀜 — 아직 손대지 않았으면 최신 값으로, 고치는 중이면 그대로(저장 때 충돌 안내)
+                    if (normalize_asin(self.asin_var.get()), self.url_var.get().strip()) == self._sel_orig \
+                            and self.hscode_var.get().strip() == self._sel_hscode:
+                        self._set_form(self._sel_hscode, asin, url)
+                        self._sel_orig = (asin, url)
+            elif self._sel_hscode is not None:
+                self._sel_hscode = None      # 다른 PC에서 지워짐 — 입력칸은 그대로 둔다(새로 추가할 수 있게)
         finally:
             self.tree.bind("<<TreeviewSelect>>", self.on_select)
+
+    def _set_form(self, hscode, asin, url):
+        self._setting = True
+        try:
+            self.hscode_var.set(hscode)
+            self.asin_var.set(asin)
+            self.url_var.set(url)
+        finally:
+            self._setting = False
+        # 표준 URL인 행은 ASIN을 고치면 URL도 따라 바뀌게, 손으로 넣은 URL은 그대로 두게
+        self._last_auto_url = url if (url and url == amazon_url_for(asin)) else ("" if not url else None)
+        self._auto_asin = ""
 
     def on_select(self, event=None):
         sel = self.tree.selection()
         if not sel:
             return
         hscode, asin, url = self.tree.item(sel[0], "values")
-        self.hscode_var.set(hscode)
-        self.asin_var.set(asin)
-        self.url_var.set(url)
+        if hscode == self._sel_hscode:
+            return                           # 폴링 재선택(같은 행) — 입력 중인 값 보존
+        self._sel_hscode = hscode
+        self._sel_orig = (asin, url)
+        self._set_form(hscode, asin, url)
+
+    def clear_form(self):
+        """선택을 풀고 칸을 비운다 — 새 코드 등록 시작."""
+        self._sel_hscode = None
+        self._sel_orig = None
+        self.tree.unbind("<<TreeviewSelect>>")
+        try:
+            self.tree.selection_remove(*self.tree.selection())
+        finally:
+            self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        self._set_form("", "", "")
+
+    def _on_tree_click(self, event):
+        if self.tree.identify_region(event.x, event.y) == "nothing":   # 행·머리글이 아닌 빈 곳
+            self.clear_form()
+
+    def _on_asin_change(self, *_):
+        if self._setting:
+            return
+        cur = self.url_var.get().strip()
+        if cur and cur != self._last_auto_url:
+            return                           # 손으로 넣은 URL은 건드리지 않는다
+        new = amazon_url_for(self.asin_var.get()) or ""
+        self._setting = True
+        try:
+            self.url_var.set(new)
+        finally:
+            self._setting = False
+        self._last_auto_url = new
+
+    def _on_url_change(self, *_):
+        if self._setting:
+            return
+        self._last_auto_url = None           # 사용자가 직접 고친 URL
+        cur = self.asin_var.get().strip()
+        if cur and cur != self._auto_asin:
+            return                           # 손으로 넣은 ASIN은 바꾸지 않음(다르면 저장 때 경고)
+        a = asin_from_url(self.url_var.get()) or ""    # 한 글자씩 치는 중 11자리가 되면 다시 비워진다
+        self._setting = True
+        try:
+            self.asin_var.set(a)
+        finally:
+            self._setting = False
+        self._auto_asin = a
+
+    def _form_values(self):
+        return (self.hscode_var.get().strip(), normalize_asin(self.asin_var.get()), self.url_var.get().strip())
+
+    def _confirm_format(self, asin, url):
+        warns = amazon_format_warnings(asin, url)
+        if not warns:
+            return True
+        return messagebox.askyesno("형식 확인", "\n".join(warns) + "\n\n그래도 저장할까요?")
 
     def add_entry(self):
-        hscode = self.hscode_var.get().strip()
+        hscode, asin, url = self._form_values()
         if not hscode:
             messagebox.showwarning("입력 필요", "HSCODE를 입력해주세요.")
             return
+        if not self._confirm_format(asin, url):
+            return
         try:
-            add_amazon_url(hscode, self.asin_var.get().strip(), self.url_var.get().strip())
+            add_amazon_url(hscode, asin, url)
         except Exception as e:
             messagebox.showerror("DB 오류", f"이미 등록된 HSCODE이거나 저장에 실패했습니다:\n{e}")
             return
+        self.clear_form()
         self.refresh()
         self.on_change()
+        messagebox.showinfo("추가 완료", f"HSCODE {hscode} 을(를) 추가했습니다.\nASIN: {asin or '-'}\nURL: {url or '-'}")
 
     def update_selected(self):
-        sel = self.tree.selection()
-        if not sel:
+        old_hscode = self._sel_hscode
+        if not old_hscode or not self.tree.selection():
             messagebox.showwarning("선택 필요", "목록에서 수정할 항목을 먼저 선택해주세요.")
             return
-        old_hscode = self.tree.item(sel[0], "values")[0]
+        hscode, asin, url = self._form_values()
+        if not hscode:
+            messagebox.showwarning("입력 필요", "HSCODE를 입력해주세요.")
+            return
+        if not self._confirm_format(asin, url):
+            return
         try:
-            update_amazon_url(old_hscode, self.hscode_var.get().strip(), self.asin_var.get().strip(), self.url_var.get().strip())
+            n = update_amazon_url(old_hscode, hscode, asin, url, expect=self._sel_orig)
         except Exception as e:
             messagebox.showerror("DB 오류", f"수정 실패:\n{e}")
             return
+        if not n:
+            self.refresh()
+            now = next((u for u in self.url_map if u.get("hscode") == old_hscode), None)
+            if now is None:
+                messagebox.showwarning("수정 안 됨", f"HSCODE {old_hscode} 이(가) 목록에 없습니다(다른 PC에서 지웠을 수 있음).\n"
+                                                  "입력한 값은 그대로 두었으니 '추가'로 다시 등록할 수 있습니다.")
+            else:
+                self._sel_orig = (now.get("asin", ""), now.get("url", ""))
+                messagebox.showwarning("수정 안 됨 — 다른 PC에서 먼저 바뀜",
+                                       f"HSCODE {old_hscode} 의 값이 그 사이 바뀌었습니다.\n"
+                                       f"지금 값: ASIN {now.get('asin') or '-'} / URL {now.get('url') or '-'}\n\n"
+                                       "입력한 값은 그대로 두었습니다. 확인 후 다시 '선택 수정'을 누르면 입력한 값으로 저장됩니다.")
+            return
+        self._sel_hscode = hscode            # 코드를 바꿔 수정해도 선택 유지
+        self._sel_orig = (asin, url)
         self.refresh()
         self.on_change()
+        what = f"{old_hscode} → {hscode}" if hscode != old_hscode else hscode
+        messagebox.showinfo("수정 완료", f"HSCODE {what} 을(를) 수정했습니다.")
 
     def delete_selected(self):
-        sel = self.tree.selection()
-        if not sel:
+        hscode = self._sel_hscode
+        if not hscode or not self.tree.selection():
+            messagebox.showwarning("선택 필요", "목록에서 삭제할 항목을 먼저 선택해주세요.")
             return
-        hscode = self.tree.item(sel[0], "values")[0]
+        if not messagebox.askyesno("삭제 확인", f"HSCODE {hscode} 을(를) 삭제할까요?"):
+            return
         try:
-            delete_amazon_url(hscode)
+            n = delete_amazon_url(hscode)
         except Exception as e:
             messagebox.showerror("DB 오류", f"삭제 실패:\n{e}")
             return
+        self.clear_form()
         self.refresh()
         self.on_change()
+        if n:
+            messagebox.showinfo("삭제 완료", f"HSCODE {hscode} 을(를) 삭제했습니다.")
+        else:
+            messagebox.showwarning("이미 없음", f"HSCODE {hscode} 은(는) 이미 목록에 없습니다(다른 PC에서 지웠을 수 있음).")
 
     def delete_all(self):
         if not self.url_map:
@@ -1897,6 +2079,7 @@ class AmazonUrlTab(ttk.Frame):
             return
 
         rows = []
+        lines = []
         errors = []
         for idx, row in df.iterrows():
             hscode = str(row["HSCODE"]).strip() if pd.notna(row["HSCODE"]) else ""
@@ -1906,12 +2089,28 @@ class AmazonUrlTab(ttk.Frame):
             asin = str(row["ASIN"]).strip() if ("ASIN" in df.columns and pd.notna(row["ASIN"])) else ""
             url = str(row["URL"]).strip() if ("URL" in df.columns and pd.notna(row["URL"])) else ""
             rows.append({"hscode": hscode, "asin": asin, "url": url})
+            lines.append(idx + 2)
+
+        rows, auto_filled, invalid = fill_missing_amazon_urls(rows)
+        if invalid:
+            bad = ", ".join(f"{lines[i]}행" for i in invalid[:20]) + (f" 외 {len(invalid) - 20}건" if len(invalid) > 20 else "")
+            if not messagebox.askyesno("ASIN 형식 확인",
+                                       f"ASIN이 영문 대문자·숫자 10자리가 아닌 행이 {len(invalid)}건 있습니다:\n{bad}\n\n"
+                                       "이 행은 URL을 자동으로 채우지 않습니다. 그대로 등록할까요?"):
+                return
 
         if not rows:
             messagebox.showwarning("등록할 내용 없음", f"유효한 행이 없습니다.\n\n오류 {len(errors)}건")
             return
 
-        # 아마존 URL은 겹쳐도 경고 없이 최신 값으로 그대로 덮어씀
+        existing = {u.get("hscode") for u in self.url_map}
+        overlap = len({r["hscode"] for r in rows} & existing)
+        if overlap and not messagebox.askyesno(
+                "덮어쓰기 확인", f"이미 등록된 HSCODE {overlap}건은 엑셀 값(ASIN·URL)으로 덮어씁니다.\n"
+                                f"새로 추가: {len({r['hscode'] for r in rows} - existing)}건\n\n계속할까요?"):
+            return
+
+        # 같은 HSCODE는 위 확인 뒤 최신 값으로 덮어씀
         try:
             ok_count = bulk_upsert_amazon_urls(rows)
         except Exception as e:
@@ -1921,7 +2120,7 @@ class AmazonUrlTab(ttk.Frame):
         self.refresh()
         self.on_change()
 
-        msg = f"등록/갱신 완료: {ok_count}건"
+        msg = f"등록/갱신 완료: {ok_count}건" + (f"\n(URL 비어 있던 {auto_filled}건은 ASIN으로 자동 채움)" if auto_filled else "")
         if errors:
             msg += f"\n\n⚠️ 건너뛴 행 {len(errors)}건:\n" + "\n".join(errors[:20])
             if len(errors) > 20:
