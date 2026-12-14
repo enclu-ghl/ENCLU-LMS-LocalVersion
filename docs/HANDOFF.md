@@ -233,9 +233,12 @@
   - 이 PC 엑셀은 보안 센터 설정으로 .xls를 못 열어 엑셀 COM 대신 xlwt 사용 — 다른 PC 엑셀에서 열 때 '제한된 보기'가 뜰 수 있음(엑셀 설정 문제)
   - [x] Codex 검토 2건(CSV 한글 인코딩 오판 타당·HTML 공백 부분 타당) 수정 → `review-check.md`
   - [x] 테스트 `tests/test_text_tidy.py` 19개 + 기존 19개 = 38개 통과. 실제 홀리카 테스트 파일 사본: 사용자 확인 변환과 다른 칸 0·글자 아닌 칸 0. 화면 전환·브랜드 검사·덮어쓰기 취소/승인 스모크 통과. 허브 `--selftest`에 `.xls 쓰기(xlwt)` 점검 추가·통과
-  - [x] `requirements.txt`·`ENCLU_SCM.spec`(xlwt, text_tidy) 추가 — **직원 PC는 허브 새 버전(v1.3.25) 릴리스 필요(사용자 확인 후)**. 개발 PC는 `py -3 -m pip install xlwt==1.3.0`
+  - [x] `requirements.txt`·`ENCLU_SCM.spec`(xlwt, text_tidy) 추가 → **v1.3.25 릴리스 완료(2026-12-14 10:42, 커밋 a0ff096, CI exe 자가진단 `.xls 쓰기` OK)**. 직원 PC는 허브 업데이트 후 사용. 개발 PC는 `py -3 -m pip install xlwt==1.3.0`
   - [ ] 실제 엑셀에서 결과 .xls 열기 확인(이 PC는 보안 설정으로 불가 — 다른 PC에서)
   - 지시서 질문 4개는 기본값으로 결정(`reports/AX-20261214-01/plan-check.md`): 수식=계산 결과, HTML=첫 표, 자정 시각 표시는 서식 기준, 병합은 값만
+- **운영 데이터 정정 — 2026-10-16 마감 시각 (2026-12-14, 서버 PC, 사용자 승인)**: A·B·F동 `manpower_log` 마감 23:59(입력 오류) → 17:00.
+  `correction_logic.apply_manpower`로 정정해 변경 이력 남음(수정자 "Claude(사용자 요청)"). 세 동 모두 오전 '중지' 이후 재시작 기록이 없어 인시 변화 없음(확인 후 저장).
+  마감 기준: 행사 기간 18시, 비행사 기간 15~17시. 그날 오후 작업 기록 누락 여부는 현장 확인 필요(누락이면 그날 UPH 과대).
 - **AX 개발 환경 구축** (브랜치 `ax/setup-v2`): 공통 규칙·Codex 지시/검토 스크립트 추가, WSL·Hermes 설치와 연결 시험까지 완료. Hermes 전체 흐름은 미검증.
   - [x] Codex CLI 설치·ChatGPT 로그인
   - [x] Codex 검토 스크립트 연결 시험 (AX-20261014-01, `reports/AX-20261014-01/`) — 지적 2건 검증·수정
