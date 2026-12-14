@@ -87,9 +87,11 @@ def get_engine():
 
 POLL_INTERVAL_MS = 5000  # 관리 탭들이 몇 ms마다 DB를 다시 조회할지 (실시간에 가깝게)
 
-PLATFORMS = ["큐텐", "아마존", "라쿠텐", "스타일셀러"]
+# 단순 텍스트 정리(AX-20261214-01): 모든 칸을 값 그대로 글자로 바꿔 97-2003(.xls)로 저장. 자르는 방식 없음.
+TEXT_TIDY_PLATFORM = "단순 텍스트 정리"
+PLATFORMS = ["큐텐", "아마존", "라쿠텐", "스타일셀러", TEXT_TIDY_PLATFORM]
 # 1단계에서는 큐텐만 실제 동작. 나머지는 선택은 가능하지만 실행 시 "준비중" 안내.
-IMPLEMENTED_PLATFORMS = {"큐텐", "아마존", "라쿠텐", "스타일셀러"}
+IMPLEMENTED_PLATFORMS = {"큐텐", "아마존", "라쿠텐", "스타일셀러", TEXT_TIDY_PLATFORM}
 
 MODES = [
     "1. 파일 정리 (기본 정보만 정리 후 저장)",
@@ -113,6 +115,7 @@ PLATFORM_SUPPORTED_MODES = {
     "아마존": [MODES[0]],
     "라쿠텐": [MODES[0]],
     "스타일셀러": [MODES[0]],
+    TEXT_TIDY_PLATFORM: [MODES[0]],   # 모드 칸은 잠기고 실제로는 쓰지 않는다
 }
 
 
@@ -2144,7 +2147,7 @@ class OrderTab(ttk.Frame):
         self.mode_var = tk.StringVar(value=MODES[0])
 
         sub = ttk.Label(
-            self, text="큐텐: 정리+모드1~6 동작 · 아마존/라쿠텐/스타일셀러: 정리(모드1)만 동작",
+            self, text="큐텐: 정리+모드1~6 동작 · 아마존/라쿠텐/스타일셀러: 정리(모드1)만 동작 · 단순 텍스트 정리: 모든 칸 글자로 → 97-2003(.xls)",
             foreground="#888", font=("맑은 고딕", 9)
         )
         sub.pack(anchor="w", pady=(0, 10))
@@ -2305,6 +2308,8 @@ class OrderTab(ttk.Frame):
         self.mode_combo["values"] = supported
         if self.mode_var.get() not in supported:
             self.mode_var.set(supported[0])
+        # 단순 텍스트 정리는 자르는 방식이 없다 — 모드 칸 잠금(모드1 고정이라 싱글·일괄 칸도 숨겨짐)
+        self.mode_combo.config(state="disabled" if platform == TEXT_TIDY_PLATFORM else "readonly")
         self.on_mode_change()
 
     def on_mode_change(self, event=None):
@@ -2363,6 +2368,9 @@ class OrderTab(ttk.Frame):
         if platform not in IMPLEMENTED_PLATFORMS:
             messagebox.showinfo("준비중", f"'{platform}' 플랫폼은 아직 개발 중입니다. (다음 단계에서 추가 예정)")
             return
+        if platform == TEXT_TIDY_PLATFORM:
+            self._start_text_tidy(brand, input_path, output_folder)
+            return
         if mode not in IMPLEMENTED_MODES:
             messagebox.showinfo("준비중", f"'{mode}' 모드는 아직 개발 중입니다.")
             return
@@ -2399,6 +2407,62 @@ class OrderTab(ttk.Frame):
             daemon=True
         )
         thread.start()
+
+    # ── 단순 텍스트 정리 (AX-20261214-01) ──
+    def _start_text_tidy(self, brand, input_path, output_folder):
+        """메인 스레드: 파일명 결정·경로 충돌·덮어쓰기 확인까지 하고 작업 스레드를 띄운다."""
+        import text_tidy
+        try:
+            os.makedirs(output_folder, exist_ok=True)
+        except Exception as e:
+            messagebox.showerror("저장 폴더 오류", f"기본 저장 폴더를 만들 수 없습니다.\n{e}")
+            return
+        out_path = os.path.join(output_folder, text_tidy.output_filename(brand))
+        if text_tidy.same_file(input_path, out_path):
+            messagebox.showwarning("파일 이름 겹침",
+                                   "올린 파일과 저장할 파일이 같은 파일입니다.\n원본을 덮어쓰지 않도록 중단했습니다.\n"
+                                   "원본 파일 이름을 바꾸거나 다른 폴더로 옮긴 뒤 다시 실행해 주세요.")
+            return
+        if os.path.exists(out_path):
+            if not messagebox.askyesno("덮어쓰기 확인",
+                                       f"같은 이름의 파일이 이미 있습니다.\n\n{os.path.basename(out_path)}\n\n덮어쓸까요?"):
+                self.log("덮어쓰기 취소 — 저장하지 않았습니다.")
+                return
+
+        self.run_btn.config(state="disabled")
+        self.set_status("🟡 진행 중...")
+        self.log(f"===== 실행 시작 — 플랫폼:{TEXT_TIDY_PLATFORM} / 브랜드:{brand} =====")
+        self.log(f"입력 파일: {input_path}")
+        threading.Thread(target=self._text_tidy_worker, args=(input_path, out_path), daemon=True).start()
+
+    def _text_tidy_worker(self, input_path, out_path):
+        import text_tidy
+        try:
+            sheets, warnings = text_tidy.read_as_text(input_path)
+            for name, rows in sheets:
+                self.log(f"  시트 '{name}': {len(rows):,}행 × {max((len(r) for r in rows), default=0)}열")
+            for w in warnings:
+                self.log(f"  ⚠️ {w}")
+            problems = text_tidy.check_xls_limits(sheets)
+            if problems:
+                msg = "97-2003(.xls) 형식 한계를 넘어 저장하지 않았습니다.\n\n" + "\n".join(problems)
+                self.log("❌ " + msg.replace("\n", " "))
+                self.after(0, lambda: messagebox.showerror("저장 불가", msg))
+                self._finish_run("🔴 오류")
+                return
+            self.set_status("🟡 저장 중...")
+            info = text_tidy.save_xls_verified(sheets, out_path)
+            self.log(f"✅ 저장 완료 (시트 {info['sheets']}개 · {info['rows']:,}행 · 값 {info['cells']:,}칸, 다시 읽어 전부 글자 확인)")
+            self.log(f"   → {out_path}")
+            self._finish_run("🟢 완료")
+        except text_tidy.TextTidyError as e:
+            self.log(f"❌ {e}")
+            self.after(0, lambda m=str(e): messagebox.showerror("단순 텍스트 정리 실패", m))
+            self._finish_run("🔴 오류")
+        except Exception as e:
+            self.log(f"❌ 처리 중 오류: {type(e).__name__}: {e}")
+            self.after(0, lambda m=f"{type(e).__name__}: {e}": messagebox.showerror("단순 텍스트 정리 실패", m))
+            self._finish_run("🔴 오류")
 
     def _finish_run(self, status_text):
         """처리 종료(성공/실패 무관) 시 버튼/상태를 원상복구 — 항상 메인 스레드에서 실행되도록 예약."""

@@ -150,6 +150,19 @@ def _run_checks(rep: Report) -> None:
         import xlrd  # noqa: F401
         return "구형 .xls 읽기 엔진 있음 (WMS 다운로드 파일)"
 
+    def xls_write():
+        """주문파일정리 '단순 텍스트 정리'가 97-2003(.xls)을 직접 쓴다 (AX-20261214-01).
+        메모리에 한 장 써서 xlrd로 다시 읽어 글자 칸인지까지 확인한다."""
+        import xlrd
+        import xlwt
+        wb = xlwt.Workbook(encoding="utf-8")
+        wb.add_sheet("t").write(0, 0, "0012", xlwt.easyxf(num_format_str="@"))
+        buf = io.BytesIO()
+        wb.save(buf)
+        cell = xlrd.open_workbook(file_contents=buf.getvalue()).sheet_by_index(0).cell(0, 0)
+        assert cell.ctype == xlrd.XL_CELL_TEXT and cell.value == "0012"
+        return ".xls 쓰기(xlwt) + 다시 읽기 성공"
+
     def pg_driver():
         # 더미라도 커넥션 스트링 모양의 문자열은 쓰지 않는다 — CI의 접속정보 유출
         # 검사가 (정확하게) 잡아서 빌드를 막는다. 실제로 한 번 막혔다.
@@ -264,6 +277,7 @@ def _run_checks(rep: Report) -> None:
         ("HTML 파싱 (lxml)", bs4_lxml),
         ("엑셀 쓰기/읽기", excel_write_read),
         (".xls 읽기 (xlrd)", xls_engine),
+        (".xls 쓰기 (xlwt)", xls_write),
         ("PostgreSQL 드라이버", pg_driver),
         ("그래프 백엔드", mpl_backend),
         ("PDF 읽기", pdf_reader),

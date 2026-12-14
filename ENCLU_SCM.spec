@@ -60,6 +60,7 @@ a = Analysis(
         # 업무 프로그램 — modules.py가 지연 import하므로 정적 분석에 안 잡힌다.
         # 여기 적지 않으면 exe에 아예 안 들어가고 '실행할 수 없습니다'가 뜬다.
         "file_splitter_gui",
+        "text_tidy",            # 주문파일정리 '단순 텍스트 정리'가 함수 안에서 import
         "main",                 # 박스추천
         "macro_launcher",
         "matching_macro",       # macro_launcher가 --run으로 재실행
@@ -71,6 +72,7 @@ a = Analysis(
         #    ENCLU_SCM.exe --selftest 로 실제 동작까지 확인할 수 있다.
         "lxml", "lxml.etree", "lxml._elementpath",   # BeautifulSoup(html, "lxml")
         "openpyxl", "xlsxwriter", "xlrd",            # pd.read_excel(engine="...")
+        "xlwt",                                      # 단순 텍스트 정리 97-2003(.xls) 저장
         "psycopg2", "sqlalchemy.dialects.postgresql",  # create_engine("postgresql+psycopg2://")
         "matplotlib.backends.backend_tkagg",
         "tkinterdnd2",
