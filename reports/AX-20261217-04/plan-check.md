@@ -31,3 +31,8 @@
 
 ## 4. 사용자 결정 (12-17)
 - 3절 질문 전부 **추천대로** 확정.
+
+## 5. 진행 (12-17 저녁)
+- 완료: migration.sql, 웹 devbox_logic.py, tests/test_devbox.py 19건 통과(DEVBOX_PG_TEST=1).
+- 남음: app.py 화면 연결(표 없으면 카드 숨김), ax/devbox.py, AppTest, Codex 검토, 운영 적용(백업·승인).
+- 관련: AX-20261217-06(매칭 실행 기록)은 구현·검토·커밋 완료, version.txt 미상향.
