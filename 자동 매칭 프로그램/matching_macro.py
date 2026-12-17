@@ -19,6 +19,7 @@
 
 import sys
 import io
+import os
 import time
 import traceback
 from collections import Counter
@@ -93,12 +94,51 @@ LOAD_NEXT_MATCHING_CHECKBOX_ID = "load_next_matching"
 #  헬퍼 함수
 # ─────────────────────────────────────────
 
+# ── 실행 기록 (AX-20261217-06) — 로그 파일·건수 요약. 기록 실패는 매칭을 멈추지 않는다 ──
+try:
+    import matching_run_record as runrec
+except Exception:          # 모듈이 없거나 깨져도 매크로는 기존처럼 돈다
+    runrec = None
+REC = None                 # 실행 진입점에서 RunRecorder로 채운다
+
+
+def rec_bump(key, save=False):
+    """건수 하나 올림. 기록이 꺼져 있거나 실패해도 조용히 넘어간다."""
+    try:
+        if REC is not None:
+            REC.bump(key, save=save)
+    except Exception:
+        pass
+
+
+def rec_finish(status_name, detail=""):
+    try:
+        if REC is not None and runrec is not None:
+            REC.finish(getattr(runrec, status_name), detail)
+    except Exception:
+        pass
+
+
 def log(msg):
     ts = datetime.now().strftime("%H:%M:%S")
     try:
         print(f"[{ts}] {msg}", flush=True)
     except Exception:
         pass
+    try:
+        if REC is not None:          # stdout과 무관하게 파일에도 남긴다
+            REC.write_line(f"[{ts}] {msg}")
+        # 정지 분기마다 손대지 않고, 마지막 정지 안내 문구를 요약의 상세 사유로 쓴다
+        text_ = str(msg).strip()
+        if text_.startswith("🛑") or text_.startswith("[ERR]") or text_.startswith("[FAIL]") \
+                or "매칭 버튼을 찾지 못했습니다" in text_:
+            global LAST_STOP_MSG
+            LAST_STOP_MSG = text_[:200]
+    except Exception:
+        pass
+
+
+LAST_STOP_MSG = ""
 
 
 def safe_find_elements(driver, selector):
@@ -221,6 +261,7 @@ def find_matching_result_row(driver, target_text, timeout=WAIT_TIMEOUT):
             continue
     if skipped_seeding:
         log(f"    [WARN] '{target_text}' 검색결과 중 시딩 품목 {skipped_seeding}건은 건너뛰었고, 본품 행을 못 찾음")
+        rec_bump("seeding_only")
     return None
 
 
@@ -728,6 +769,7 @@ def process_one_matching_item(driver, miss_tracker=None):
             log(f"    [MISS] '{span_text}' {max_search_retries}회 재시도 후에도 결과 없음 -> 누락 가능성! 수동 확인 필요")
             if miss_tracker is not None:
                 miss_tracker["count"] += 1
+            rec_bump("options_miss", save=True)
             clear_search_input(driver)
             time.sleep(CLICK_DELAY)
             processed_count += 1
@@ -743,6 +785,7 @@ def process_one_matching_item(driver, miss_tracker=None):
                 time.sleep(CLICK_DELAY)
                 continue
             log(f"    [WARN] 안정화 실패 -> 스킵")
+            rec_bump("options_skipped")
             clear_search_input(driver)
             time.sleep(CLICK_DELAY)
             processed_count += 1
@@ -758,6 +801,7 @@ def process_one_matching_item(driver, miss_tracker=None):
             dbl_ok = safe_double_click(driver, stable_row, actions)
             if not dbl_ok:
                 log(f"    [WARN] 더블클릭 실패 -> 스킵")
+                rec_bump("options_skipped")
                 clear_search_input(driver)
                 time.sleep(CLICK_DELAY)
                 processed_count += 1
@@ -771,6 +815,7 @@ def process_one_matching_item(driver, miss_tracker=None):
             continue
         except Exception as e:
             log(f"    [WARN] 더블클릭 오류({e}) -> 스킵")
+            rec_bump("options_skipped")
             clear_search_input(driver)
             time.sleep(CLICK_DELAY)
             processed_count += 1
@@ -837,7 +882,9 @@ def process_one_matching_item(driver, miss_tracker=None):
             log(f"    [MISS] {max_dbl_retries}회 재시도 후에도 grid3 행 증가 없음 -> '{span_text}' 수동 확인 필요")
             if miss_tracker is not None:
                 miss_tracker["count"] += 1
+            rec_bump("options_miss", save=True)
         else:
+            rec_bump("options_ok")
             if retry_attempt > 0:
                 log(f"    [OK] {retry_attempt}회 재시도 후 grid3 행 증가 확인됨")
             else:
@@ -903,6 +950,7 @@ def run_matching_macro(driver):
                 log("   이 건은 화면을 직접 열어서 확인해주세요.")
                 return False
 
+            rec_bump("restarts", save=True)
             if not restart_matching_session(driver):
                 log("")
                 log("🛑 재시작(닫기->조회->연속매칭)에 실패했습니다 — 매크로를 멈춥니다.")
@@ -932,6 +980,7 @@ def run_matching_macro(driver):
                 log("[ERR] 매칭 버튼 클릭 실패 -> 정지")
                 return False
             log(f"[OK] {round_num}번째 매칭 건 -> 매칭 버튼 클릭 완료")
+            rec_bump("matching_clicks", save=True)
         except Exception as e:
             log(f"[ERR] 매칭 버튼 클릭 실패: {e} -> 정지")
             return False
@@ -941,6 +990,7 @@ def run_matching_macro(driver):
 
         if MAX_MATCHING_ROUNDS > 0 and round_num >= MAX_MATCHING_ROUNDS:
             log(f"\n설정된 반복 횟수({MAX_MATCHING_ROUNDS}회) 도달 -> 매크로 종료")
+            rec_finish("STATUS_DONE", f"설정된 반복 횟수({MAX_MATCHING_ROUNDS}회) 도달")
             return True
 
         next_spans = get_option_spans(driver)
@@ -998,9 +1048,25 @@ if __name__ == "__main__":
         print("  2. 그 Chrome에서 매칭 팝업을 열어둔 상태로 이 스크립트를 실행하세요")
         print()
 
+    # 실행 기록 시작 — 런처가 정한 실행 ID(환경변수)를 쓰고, 단독 실행이면 새로 만든다
+    try:
+        if runrec is not None:
+            REC = runrec.RunRecorder(os.environ.get(runrec.RUN_ID_ENV))
+            if REC.ok:
+                log(f"[LOG] 실행 기록 파일: {REC.log_path}")
+            else:
+                log("[WARN] 실행 기록 파일을 만들지 못했습니다 — 매칭은 그대로 진행합니다.")
+    except Exception:
+        REC = None
+
     options = webdriver.ChromeOptions()
     options.add_experimental_option("debuggerAddress", "127.0.0.1:9224")
-    driver = webdriver.Chrome(options=options)
+    try:
+        driver = webdriver.Chrome(options=options)
+    except Exception as e:
+        log(f"[ERR] 크롬(디버깅 모드) 연결 실패: {e}")
+        rec_finish("STATUS_ERROR", "크롬 연결 실패")
+        raise
 
     # 크롬 창이 작으면 이지어드민이 반응형 레이아웃으로 바뀌면서 '매칭' 버튼이
     # 화면에 아예 안 그려지거나 숨겨져서, 셀렉터는 맞는데도 매크로가 못 찾고
@@ -1020,19 +1086,28 @@ if __name__ == "__main__":
             log("매칭 팝업이 아직 안 열려있는 것으로 보여, 자동으로 시작합니다 (조회 -> 연속매칭)...")
             if not open_matching_session(driver):
                 log("[FAIL] 매칭 시작에 실패했습니다 — grid1 목록/조회 버튼 상태를 확인해주세요.")
+                rec_finish("STATUS_STOPPED", "매칭 시작 실패(grid1 조회)")
                 raise SystemExit(1)
 
         success = run_matching_macro(driver)
         if success:
+            rec_finish("STATUS_DONE", "")
             log("[DONE] 매크로 정상 완료")
         else:
+            rec_finish("STATUS_STOPPED", LAST_STOP_MSG or "안전장치로 정지")
             log("[FAIL] 매크로 비정상 종료")
     except Exception as e:
         log(f"[ERR] 오류 발생: {e}")
         # traceback.print_exc()는 sys.stderr가 None이면(콘솔 없는 재실행 환경) 그 자체로
         # AttributeError를 던진다. log()는 이미 print 실패를 삼키게 되어 있으니 그걸 통해 남긴다.
         log(traceback.format_exc())
+        rec_finish("STATUS_ERROR", f"{type(e).__name__}: {str(e)[:150]}")
     finally:
+        try:
+            if REC is not None:
+                REC.close()
+        except Exception:
+            pass
         if not IS_GUI:
             try:
                 input("\n[Enter] 키를 눌러 종료...")

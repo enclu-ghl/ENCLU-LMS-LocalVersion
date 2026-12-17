@@ -64,6 +64,7 @@ a = Analysis(
         "main",                 # 박스추천
         "macro_launcher",
         "matching_macro",       # macro_launcher가 --run으로 재실행
+        "matching_run_record",  # 매칭 실행 기록(AX-20261217-06) — 런처·매크로 둘 다 import
         "uph_control_panel",
         "watchdog_agent",       # UPH 제어판이 --run으로 재실행
         "uph_download_macro",   # 〃

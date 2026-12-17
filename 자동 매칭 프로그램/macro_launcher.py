@@ -46,6 +46,13 @@ try:
 except ImportError:
     _hub_child = None
 
+# 실행 기록(AX-20261217-06): 실행 ID를 자식에 넘기고, 끝나면 그 실행의 요약을 읽어 보여 준다.
+# 모듈이 없어도 런처는 기존처럼 동작한다.
+try:
+    import matching_run_record as _runrec
+except Exception:
+    _runrec = None
+
 # ── 색상 팔레트 ─────────────────────────────────────────────────
 BG_MAIN    = "#1E2330"   # 전체 배경 (다크 네이비)
 BG_PANEL   = "#252B3B"   # 패널 배경
@@ -78,6 +85,7 @@ class MacroLauncherApp:
         self._chrome_proc  = None   # Chrome subprocess
         self._log_queue    = queue.Queue()
         self._running      = False
+        self._current_run  = None   # 실행별 상태 {"id", "stopped"} — 지난 실행의 스레드가 새 실행을 덮지 않게 분리
 
         self._build_ui()
         self._poll_log_queue()
@@ -178,6 +186,13 @@ class MacroLauncherApp:
             activebackground=BG_MAIN, activeforeground=TEXT_MAIN,
             command=self._clear_log
         ).pack(side="right")
+        tk.Button(
+            log_header, text="📂 실행 기록 폴더",
+            font=("맑은 고딕", 9), bg=BG_PANEL, fg=TEXT_DIM,
+            relief="flat", cursor="hand2", bd=0, padx=8, pady=2,
+            activebackground=BG_MAIN, activeforeground=TEXT_MAIN,
+            command=self._open_log_folder
+        ).pack(side="right", padx=(0, 6))
 
         # ── 로그 창 ──
         log_frame = tk.Frame(self.root, bg=BG_LOG, padx=2, pady=2)
@@ -234,6 +249,17 @@ class MacroLauncherApp:
         self._log_box.configure(state="normal")
         self._log_box.delete("1.0", "end")
         self._log_box.configure(state="disabled")
+
+    def _open_log_folder(self):
+        folder = _runrec.log_dir() if _runrec else None
+        if not folder:
+            messagebox.showerror("실행 기록", "실행 기록 폴더 위치를 정할 수 없습니다(LOCALAPPDATA 없음).")
+            return
+        try:
+            os.makedirs(folder, exist_ok=True)
+            os.startfile(folder)
+        except Exception as e:
+            messagebox.showerror("실행 기록", f"폴더를 열지 못했습니다:\n{folder}\n\n{e}")
 
     # ────────────────────────────────────────────────────────────
     # 버튼 상태 관리
@@ -318,16 +344,24 @@ class MacroLauncherApp:
         self._running = True
         self._update_buttons()
 
-        thread = threading.Thread(target=self._run_macro_thread, daemon=True)
+        self._macro_proc = None             # 지난 실행의(이미 끝난) 프로세스를 중지 대상으로 잡지 않게
+        run = {"id": _runrec.new_run_id() if _runrec else None, "stopped": False}
+        self._current_run = run
+        thread = threading.Thread(target=self._run_macro_thread, args=(run,), daemon=True)
         thread.start()
 
-    def _run_macro_thread(self):
+    def _run_macro_thread(self, run=None):
+        run = run or {"id": None, "stopped": False}
+        proc = None
         try:
             # CREATE_NO_WINDOW: 콘솔(검은 창) 없이 실행
             CREATE_NO_WINDOW = 0x08000000
             cmd = (_hub_child.command("matching_macro", MACRO_FILE, PYTHON_EXE)
                    if _hub_child else [PYTHON_EXE, "-u", MACRO_FILE])
-            self._macro_proc = subprocess.Popen(
+            env = dict(os.environ)
+            if _runrec and run.get("id"):
+                env[_runrec.RUN_ID_ENV] = run["id"]
+            proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -336,61 +370,115 @@ class MacroLauncherApp:
                 errors="replace",
                 bufsize=1,
                 cwd=BASE_DIR,
+                env=env,
                 creationflags=CREATE_NO_WINDOW
             )
-            # stdout 실시간 읽기
-            for line in self._macro_proc.stdout:
-                self._log_queue.put(line)
+            self._macro_proc = proc
+            if run.get("stopped"):            # 프로세스가 뜨기 전에 중지를 눌렀다
+                if self._kill_tree(proc):
+                    self._running = False
+                    self.root.after(0, self._update_buttons)
+                else:
+                    self._log_queue.put("❌ 중지 실패 — 매크로가 아직 실행 중입니다. [중지]를 다시 눌러 주세요.\n")
+            # stdout 실시간 읽기 — 중지 버튼이 파이프를 닫으면 읽기 오류로 빠져나온다(정상)
+            try:
+                for line in proc.stdout:
+                    self._log_queue.put(line)
+            except (ValueError, OSError):
+                pass
 
-            self._macro_proc.wait()
-            retcode = self._macro_proc.returncode
-            self._log_queue.put(
-                f"{'✅ 매크로 정상 종료' if retcode == 0 else f'❌ 매크로 종료 (코드: {retcode})'}\n"
-            )
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self._log_queue.put("❌ 매크로 프로세스가 끝나지 않았습니다 — 실행 요약을 확정하지 못했습니다.\n")
+                return
+            retcode = proc.returncode
+            if run.get("stopped"):
+                self._log_queue.put("⚠ 매크로 중지됨 (프로세스 종료 확인)\n")
+            else:
+                self._log_queue.put(
+                    f"{'✅ 매크로 정상 종료' if retcode == 0 else f'❌ 매크로 종료 (코드: {retcode})'}\n"
+                )
+            self._report_summary(run)
         except Exception as e:
             self._log_queue.put(f"❌ 실행 오류: {e}\n")
         finally:
-            self._running = False
-            self.root.after(0, self._update_buttons)
+            # 지금 실행에 대해서만 화면 상태를 되돌린다(이미 새 실행이 시작됐으면 손대지 않음)
+            if self._current_run is run:
+                self._running = False
+                self.root.after(0, self._update_buttons)
+
+    def _report_summary(self, run):
+        """프로세스 종료가 확인된 뒤 이 실행의 요약을 확정·표시. 다른 실행 파일은 보지 않는다."""
+        if not _runrec or not run.get("id"):
+            return
+        _, summary_path = _runrec.paths_for(run["id"])
+        s = _runrec.finalize_after_exit(summary_path, run.get("stopped"))
+        if s is None:
+            self._log_queue.put(f"⚠ 이번 실행의 요약을 읽지 못했습니다 (기록 폴더: {_runrec.log_dir() or '없음'})\n")
+            return
+        for line in _runrec.format_summary(s).splitlines():
+            self._log_queue.put(line + "\n")
 
     # ────────────────────────────────────────────────────────────
     # 매크로 중지
     # ────────────────────────────────────────────────────────────
     def _stop_macro(self):
-        if not self._running or self._macro_proc is None:
+        if not self._running:
             return
 
         self._append_log("매크로 중지 요청...", "warn")
+        if self._current_run is not None:
+            self._current_run["stopped"] = True   # 요약 확정은 리더 스레드가 프로세스 종료 확인 후 한 번만
+        if self._macro_proc is None:
+            # 시작 직후라 아직 프로세스가 없다 — 리더 스레드가 프로세스를 만들자마자 같은 방식으로 끝낸다
+            self._append_log("시작 직후 중지 — 매크로가 뜨는 즉시 종료합니다", "warn")
+            return
+        if not self._kill_tree(self._macro_proc):
+            # 매크로가 살아 있는데 시작 버튼을 다시 열면 같은 화면에서 매칭이 두 개 돈다 → 실행 중 상태 유지
+            self._append_log("❌ 중지 실패 — 매크로가 아직 실행 중입니다. [중지]를 다시 눌러 주세요.", "err")
+            return
+        self._running = False
+        self._update_buttons()
+        self._append_log("중지 신호를 보냈습니다 — 종료가 확인되면 실행 요약을 표시합니다", "warn")
+
+    def _kill_tree(self, proc):
+        """프로세스 트리 종료. 실제로 끝났음을 확인하면 True."""
         # ⚠️ CTRL_C_EVENT는 자식이 CREATE_NEW_PROCESS_GROUP으로 생성됐을 때만 먹는다.
         #    여기 자식은 그렇지 않아 항상 실패했고, except가 그걸 삼켜 조용히 kill()로
         #    떨어졌다 — '얌전한 종료'는 한 번도 일어난 적이 없다.
         #    게다가 kill()은 onefile 부트로더만 죽여서 실제 매크로와 chromedriver가
         #    살아남는다. 시작/중지를 반복할수록 chromedriver가 쌓인다.
         #    트리째(/T) 정리하는 쪽으로 통일한다.
+        if proc.poll() is not None:
+            return True                 # 이미 끝난 프로세스 — pid 재사용 위험이 있어 taskkill하지 않는다
         try:
             if sys.platform == "win32":
                 subprocess.run(
-                    ["taskkill", "/PID", str(self._macro_proc.pid), "/T", "/F"],
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                     capture_output=True, timeout=10,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             else:
-                self._macro_proc.terminate()
+                proc.terminate()
         except Exception:
             try:
-                self._macro_proc.kill()
+                proc.kill()
             except Exception:
                 pass
-        # 리더 스레드가 파이프에 묶여 영영 안 돌아오는 걸 막는다
         try:
-            if self._macro_proc.stdout:
-                self._macro_proc.stdout.close()
+            proc.wait(timeout=10)       # taskkill 반환값이 아니라 실제 종료로 판단
         except Exception:
             pass
-
-        self._running = False
-        self._update_buttons()
-        self._append_log("매크로 중지됨", "warn")
+        if proc.poll() is None:
+            return False
+        # 리더 스레드가 파이프에 묶여 영영 안 돌아오는 걸 막는다
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except Exception:
+            pass
+        return True
 
     # ────────────────────────────────────────────────────────────
     # 로그 큐 폴링 (GUI 스레드에서 주기적으로 처리)
@@ -415,6 +503,9 @@ class MacroLauncherApp:
             ):
                 return
             self._stop_macro()
+            if self._running and self._macro_proc is not None and self._macro_proc.poll() is None:
+                messagebox.showerror("종료 실패", "매크로를 멈추지 못해 창을 닫지 않았습니다.\n[중지]를 다시 눌러 주세요.")
+                return
 
         self.root.destroy()
 
