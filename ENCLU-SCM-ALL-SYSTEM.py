@@ -11,6 +11,9 @@ ENCLU SCM ALL SYSTEM — 허브 진입점
   7. 파일 찢기 프로그램         (file_splitter_gui.py) - 창으로 내장
   8. OMS 송장 출력 제작 프로그램 (준비중 — 로드맵)
   9. 소모품 데이터 작성 및 보관 분석 (준비중 — 로드맵)
+ 10. 업무 매뉴얼                (웹)                   - 브라우저 실행
+ 11. 개발 소통 창구             (웹)                   - 브라우저 실행
+  (그 밖의 웹 카드는 아래 APPS 목록 참고)
 ──────────────────────────────────────────────────────────────
 업무 프로그램은 허브와 같은 프로세스에서 Toplevel 창으로 뜬다 (hub/modules.py).
 따라서 exe 하나만 배포하면 팀원 PC에서도 전부 동작한다.
@@ -44,6 +47,8 @@ WEB_SYSTEMS = {
     "supplies_mgmt": "equipment",
     "stock_alloc":   "alloc",
     "weekly_plan":   "weekly",
+    "manual_web":    "manual",
+    "devbox_web":    "devbox",
 }
 
 # 업무 프로그램은 더 이상 subprocess로 외부 .py를 실행하지 않는다.
@@ -165,6 +170,26 @@ APPS = [
         "status_text": "브라우저에서 열림",
         "mode": "web",
     },
+    {
+        "key": "manual_web",
+        "title": "업무\n매뉴얼",
+        "desc": "업무 절차 검색 · 섹션별 목차 ·\n현장 노하우 기록 (웹)",
+        "icon": "📚",
+        "badge_color": "#2E7D32",
+        "badge_bg": "#E8F5E9",
+        "status_text": "브라우저에서 열림",
+        "mode": "web",
+    },
+    {
+        "key": "devbox_web",
+        "title": "개발\n소통 창구",
+        "desc": "기능 제안 · 시스템 개선 ·\n직접 만든 코드 공유 (웹)",
+        "icon": "💡",
+        "badge_color": "#2E7D32",
+        "badge_bg": "#E8F5E9",
+        "status_text": "브라우저에서 열림",
+        "mode": "web",
+    },
 ]
 
 
@@ -249,7 +274,8 @@ class HubApp:
         # 열 수는 화면 높이에 맞춰 정한다. 창은 크기 조절이 막혀 있어서, 카드가
         # 늘어나 세로가 화면을 넘으면 아래쪽 카드를 볼 방법이 아예 없어진다.
         # (카드 10개를 3열로 놓으면 1179px가 되어 1080p 모니터에서 잘렸다)
-        cols = 3 if len(APPS) <= 9 else 4
+        # 13개부터는 4열이면 4줄(약 1130px)이 되어 다시 잘리므로 5열로 3줄을 유지한다.
+        cols = 3 if len(APPS) <= 9 else 4 if len(APPS) <= 12 else 5
         for i, app_info in enumerate(APPS):
             card = self._make_card(grid, app_info)
             card.grid(row=i // cols, column=i % cols, padx=8, pady=8, sticky="nsew")
