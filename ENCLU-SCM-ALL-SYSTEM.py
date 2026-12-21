@@ -26,20 +26,21 @@ import os
 import sys
 import tkinter as tk
 import webbrowser
-from tkinter import messagebox
+from tkinter import messagebox, simpledialog
 
 from hub import config as cfg_mod
 from hub import modules as mod_loader
 from hub import paths
 from hub import theme as theme_mod
 from hub import updater
+from hub import secrets as cred_mod
+from hub import webaddr
 
 VERSION = paths.read_version()
 
 # 웹 시스템 (재고조사 / 무게구간 / UPH 현황판 / 비품 / 재고할당 — 같은 앱, 쿼리파라미터로 바로 진입)
-# 2026-10-13 서버 PC 로컬 운영으로 전환. 기본은 사내 주소이고, 외부 직원은 config.json 의
-# "web_base_url" (예: Tailscale 주소) 또는 환경변수 ENCLU_WEB_BASE_URL 로 바꾼다.
-DEFAULT_WEB_BASE_URL = "http://192.168.0.46:8501/"
+# 서버 PC에서 도는 앱이라 주소가 PC(사내망/Tailscale)마다 다를 수 있다. 공개 저장소라 주소를 여기 적지 않고
+# hub/webaddr.py 가 환경변수 → 설정(web_base_url) → 저장된 DB 접속정보의 서버 순으로 찾는다 (AX-20261221-01).
 WEB_SYSTEMS = {
     "inventory_web": "inventory",
     "weight_web":    "weight",
@@ -425,12 +426,31 @@ class HubApp:
 
     def _web_url(self, key: str) -> str:
         system = WEB_SYSTEMS.get(key)
-        if not system:
-            return ""
-        base = os.environ.get("ENCLU_WEB_BASE_URL") or self.cfg.get("web_base_url") or DEFAULT_WEB_BASE_URL
-        return f"{base.rstrip('/')}/?system={system}"
+        base = webaddr.resolve(self.cfg, cred_mod.load(), os.environ) if system else ""
+        return f"{base}/?system={system}" if base else ""
+
+    def _ask_web_base(self) -> bool:
+        """주소를 찾을 단서가 없는 PC에서 한 번만 묻고 config.json에 저장한다. 저장했으면 True."""
+        hint = ""
+        while True:
+            typed = simpledialog.askstring(
+                "웹 시스템 주소",
+                f"{hint}웹 시스템(재고조사·UPH 현황판 등)이 있는 서버 주소를 입력하세요.\n"
+                "관리자에게 받은 주소를 그대로 붙여 넣으면 됩니다. 한 번만 입력하면 됩니다.",
+                parent=self.root)
+            if typed is None:
+                return False
+            base = webaddr.normalize(typed)
+            if base:
+                self.cfg["web_base_url"] = base
+                if not cfg_mod.save(self.cfg):
+                    messagebox.showwarning("저장 실패", "주소를 저장하지 못했습니다. 다음에 다시 물어봅니다.", parent=self.root)
+                return True
+            hint = "주소 형식이 맞지 않습니다.\n\n"
 
     def _launch_web(self, key: str, info: dict):
+        if key in WEB_SYSTEMS and not self._web_url(key) and not self._ask_web_base():
+            return
         url = self._web_url(key)
         if not url:
             messagebox.showerror("URL 없음",

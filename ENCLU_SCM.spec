@@ -56,7 +56,7 @@ a = Analysis(
     hiddenimports=[
         # 허브 지원 모듈
         "hub", "hub.child", "hub.config", "hub.modules",
-        "hub.paths", "hub.secrets", "hub.selftest", "hub.theme", "hub.updater",
+        "hub.paths", "hub.secrets", "hub.selftest", "hub.theme", "hub.updater", "hub.webaddr",
         # 업무 프로그램 — modules.py가 지연 import하므로 정적 분석에 안 잡힌다.
         # 여기 적지 않으면 exe에 아예 안 들어가고 '실행할 수 없습니다'가 뜬다.
         "file_splitter_gui",

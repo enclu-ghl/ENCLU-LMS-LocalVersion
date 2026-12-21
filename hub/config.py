@@ -12,7 +12,7 @@ import os
 import tkinter as tk
 from tkinter import filedialog, ttk
 
-from . import paths, theme as theme_mod
+from . import paths, theme as theme_mod, webaddr
 
 FILENAME = "config.json"
 
@@ -20,6 +20,7 @@ DEFAULTS = {
     "download_folder": "",
     "save_folder": "",
     "theme": "light",
+    "web_base_url": "",      # 비우면 hub/webaddr.py가 DB 접속정보의 서버 주소로 찾는다
     "version": "1.0.0",
 }
 
@@ -129,6 +130,7 @@ class SetupDialog(tk.Toplevel):
         self.theme_var = tk.StringVar(value=self._cfg.get("theme", "light"))
         self.dl_var = tk.StringVar(value=self._cfg.get("download_folder", ""))
         self.sv_var = tk.StringVar(value=self._cfg.get("save_folder", ""))
+        self.web_var = tk.StringVar(value=self._cfg.get("web_base_url", ""))
 
         self._build()
         self._apply_theme()
@@ -173,6 +175,9 @@ class SetupDialog(tk.Toplevel):
                          "WMS/OMS 파일을 내려받는 폴더입니다.")
         self._folder_row(self.body, "저장 폴더", self.sv_var,
                          "프로그램이 만든 결과 파일이 저장될 폴더입니다.")
+        self._folder_row(self.body, "웹 시스템 주소 (선택)", self.web_var,
+                         "비워 두면 자동으로 찾습니다. 웹 카드가 안 열릴 때만 관리자에게 받아 입력하세요.",
+                         browse=False)
 
         self.theme_label = tk.Label(
             self.body, text="화면 테마", font=("맑은 고딕", 10, "bold"),
@@ -214,7 +219,7 @@ class SetupDialog(tk.Toplevel):
         )
         self.hint.pack(side="left")
 
-    def _folder_row(self, parent, label_text, var, help_text):
+    def _folder_row(self, parent, label_text, var, help_text, browse=True):
         pal = theme_mod.get(self.theme_var.get())
 
         lab = tk.Label(parent, text=label_text, font=("맑은 고딕", 10, "bold"),
@@ -225,11 +230,13 @@ class SetupDialog(tk.Toplevel):
         row.pack(fill="x")
         entry = tk.Entry(row, textvariable=var, font=("맑은 고딕", 9),
                          relief="flat", width=46)
-        entry.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 6))
-        btn = tk.Button(row, text="찾아보기", font=("맑은 고딕", 9),
-                        relief="flat", bd=0, cursor="hand2",
-                        command=lambda v=var: self._pick(v))
-        btn.pack(side="left")
+        entry.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 6 if browse else 0))
+        btn = None
+        if browse:
+            btn = tk.Button(row, text="찾아보기", font=("맑은 고딕", 9),
+                            relief="flat", bd=0, cursor="hand2",
+                            command=lambda v=var: self._pick(v))
+            btn.pack(side="left")
 
         help_lab = tk.Label(parent, text=help_text, font=("맑은 고딕", 8),
                             bg=pal["BG"], fg=pal["TEXT_SUB"])
@@ -241,7 +248,8 @@ class SetupDialog(tk.Toplevel):
         self._themed.append(("label", lab))
         self._themed.append(("frame", row))
         self._themed.append(("entry", entry))
-        self._themed.append(("button", btn))
+        if btn is not None:
+            self._themed.append(("button", btn))
         self._themed.append(("sub", help_lab))
 
     def _pick(self, var):
@@ -297,6 +305,12 @@ class SetupDialog(tk.Toplevel):
         self.geometry(f"+{px + (pw - w) // 2}+{py + (ph - h) // 3}")
 
     def _on_ok(self):
+        typed = self.web_var.get().strip()
+        base = webaddr.normalize(typed)
+        if typed and not base:
+            self.hint.config(text="웹 시스템 주소 형식이 맞지 않습니다.")
+            return
+        self._cfg["web_base_url"] = base
         self._cfg["download_folder"] = self.dl_var.get().strip()
         self._cfg["save_folder"] = self.sv_var.get().strip()
         self._cfg["theme"] = self.theme_var.get()
