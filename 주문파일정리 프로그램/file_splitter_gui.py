@@ -705,6 +705,106 @@ def clean_qoo10(df, context=None):
 
 
 # ══════════════════════════════════════════════════════════════
+# 큐텐 — 랜덤 사은품 추가 (AX-20261222-01)
+#
+# 랜덤 사은품은 주문마다 정해져 있어 OMS에서 일괄로 붙이기 어렵다. 사은품 파일에서 상품명에
+# '랜덤'이 있고 원본 옵션코드에 없는 것만 옵션코드 뒤에 ',코드'로 붙인다.
+# 그 밖의 사은품은 OMS에서 붙이므로 여기서는 붙이지 않고 로그로만 알린다.
+#
+# 짝: 원본 (주문번호, 장바구니번호) = 사은품 파일 (주문번호, 주문상세번호)
+# ⚠ clean_qoo10 다음에 불러야 한다 — 옵션코드가 빈 행에 먼저 붙이면 본품 코드가 채워지지 않는다.
+# ══════════════════════════════════════════════════════════════
+GIFT_FILE_COLUMNS = ["주문번호", "주문상세번호", "상품명", "옵션명", "주문수량"]
+RANDOM_GIFT_WORD = "랜덤"
+
+
+def _split_option_codes(value):
+    """'A,B*2' -> [('A', 1), ('B', 2)] — '*' 뒤 숫자는 수량이다."""
+    out = []
+    for part in str(value).split(","):
+        code, star, n = part.strip().rpartition("*")
+        if star and code and n.strip().isdigit():
+            out.append((code.strip(), int(n)))
+        elif part.strip():
+            out.append((part.strip(), 1))
+    return out
+
+
+def add_random_gifts(df, gift_df):
+    """정리된 큐텐 df에 랜덤 사은품 코드를 붙인다. 원본 df는 바꾸지 않는다.
+
+    반환: {"df", "added": 붙인 개수, "orders": 붙은 주문 수,
+           "skipped": {(코드, 상품명): 건수} 랜덤이 아니라 붙이지 않은 것,
+           "check": [사람이 직접 확인할 내용]}
+    파일이 잘못됐거나 짝을 못 찾으면 ValueError — 일부만 붙은 파일을 만들지 않는다.
+    """
+    missing = [c for c in GIFT_FILE_COLUMNS if c not in gift_df.columns]
+    if missing:
+        raise ValueError(f"사은품 파일 필수 컬럼 누락: {missing} (사은품 파일이 맞는지 확인해주세요)")
+    missing = [c for c in ("주문번호", "장바구니번호", "수량", "판매자옵션코드") if c not in df.columns]
+    if missing:
+        raise ValueError(f"원본 파일 필수 컬럼 누락: {missing} (큐텐 원본 파일이 맞는지 확인해주세요)")
+
+    df = df.copy()
+    gift_df = gift_df[GIFT_FILE_COLUMNS].fillna("").astype(str).apply(lambda col: col.str.strip())
+    is_random = gift_df["상품명"].str.contains(RANDOM_GIFT_WORD, regex=False)
+    if not is_random.any():
+        raise ValueError(f"사은품 파일에 상품명이 '{RANDOM_GIFT_WORD}'인 줄이 없습니다. 파일을 확인해주세요.")
+    blank = gift_df.index[is_random & (gift_df["옵션명"] == "")]
+    if len(blank):
+        raise ValueError("사은품 파일의 랜덤 사은품에 옵션명이 비어 있습니다: "
+                         + ", ".join(f"{i + 2}행" for i in blank[:10]))
+
+    positions = {}
+    for idx in df.index:
+        key = (str(df.at[idx, "주문번호"]).strip(), str(df.at[idx, "장바구니번호"]).strip())
+        positions.setdefault(key, []).append(idx)
+
+    random_keys = list(dict.fromkeys(zip(gift_df.loc[is_random, "주문번호"], gift_df.loc[is_random, "주문상세번호"])))
+    unmatched = [k[0] for k in random_keys if k not in positions]
+    if unmatched:
+        more = f" 외 {len(unmatched) - 10}건" if len(unmatched) > 10 else ""
+        raise ValueError(f"사은품 파일에 원본 파일에 없는 주문이 {len(unmatched)}건 있습니다.\n"
+                         f"주문번호: {', '.join(unmatched[:10])}{more}\n\n"
+                         "같은 날짜·같은 브랜드의 파일인지 확인해주세요. (파일은 저장되지 않았습니다)")
+    repeated = [k[0] for k in random_keys if len(positions[k]) > 1]
+    if repeated:
+        raise ValueError(f"원본 파일에 같은 주문번호가 두 번 이상 있어 어디에 붙일지 정할 수 없습니다: {', '.join(repeated[:10])}")
+
+    added, added_orders, skipped, check = 0, 0, {}, []
+    for key, lines in gift_df.assign(__random__=is_random).groupby(["주문번호", "주문상세번호"], sort=False):
+        if key not in positions:
+            continue  # 랜덤 사은품이 없는 주문 — 붙일 것이 없다
+        idx = positions[key][0]
+        order_qty = pd.to_numeric(df.at[idx, "수량"], errors="coerce")
+        have = {}
+        for code, n in _split_option_codes(df.at[idx, "판매자옵션코드"]):
+            have.setdefault(code, []).append(n)
+        new_codes = []
+        # 본품 줄부터 원본과 짝을 지운다 — 산 상품과 랜덤 사은품이 같은 코드여도 랜덤이 남아 붙는다
+        for line in lines.sort_values("__random__", kind="stable").to_dict("records"):
+            code, name = line["옵션명"], line["상품명"]
+            qty = pd.to_numeric(line["주문수량"], errors="coerce")
+            if have.get(code):
+                n = have[code].pop(0)
+                if line["__random__"] and qty > order_qty * n:
+                    check.append(f"주문번호 {key[0]}: {name} ({code}) — 이미 있는 코드인데 사은품 파일 수량({qty:g})이 더 많음")
+            elif not line["__random__"]:
+                skipped[(code, name)] = skipped.get((code, name), 0) + 1
+            elif qty == order_qty:
+                new_codes.append(code)
+            else:
+                # 옵션코드는 주문수량만큼 곱해져 나가므로, 수량이 다르면 붙일 경우 과다·과소 출고가 된다
+                check.append(f"주문번호 {key[0]}: {name} ({code}) — 주문수량 {order_qty:g}, 사은품 수량 "
+                             f"{line['주문수량'] or '빈칸'}이라 붙이지 않음")
+        if new_codes:
+            df.at[idx, "판매자옵션코드"] = ",".join([str(df.at[idx, "판매자옵션코드"])] + new_codes)
+            added += len(new_codes)
+            added_orders += 1
+    return {"df": df, "added": added, "orders": added_orders, "skipped": skipped, "check": check}
+
+
+# ══════════════════════════════════════════════════════════════
 # 아마존 — 파일 정리 로직
 #
 # 1. H열 YOMIGANA를 G열 RECEIVER_NAME 기준 가타카나로 변환
@@ -2210,6 +2310,20 @@ class OrderTab(ttk.Frame):
         ttk.Entry(raku_inner, textvariable=self.input_path2_var, state="readonly").pack(side="left", fill="x", expand=True)
         ttk.Button(raku_inner, text="파일 선택", command=self.select_input_file2).pack(side="left", padx=(6, 0))
 
+        # 큐텐 전용 — 랜덤 사은품 추가 (AX-20261222-01)
+        self.gift_on_var = tk.BooleanVar(value=False)
+        self.gift_path_var = tk.StringVar(value="")
+        self.gift_check = ttk.Checkbutton(self.file_frame, text="랜덤 사은품 추가 (사은품 파일 필요)",
+                                          variable=self.gift_on_var, command=self.on_gift_toggle)
+        self.gift_file_row = ttk.Frame(self.file_frame)
+        ttk.Label(self.gift_file_row, text="사은품 파일", foreground="#333", font=("맑은 고딕", 9, "bold")).pack(anchor="w", pady=(4, 2))
+        gift_inner = ttk.Frame(self.gift_file_row)
+        gift_inner.pack(fill="x")
+        ttk.Entry(gift_inner, textvariable=self.gift_path_var, state="readonly").pack(side="left", fill="x", expand=True)
+        ttk.Button(gift_inner, text="파일 선택", command=self.select_gift_file).pack(side="left", padx=(6, 0))
+        ttk.Label(self.gift_file_row, text="상품명에 '랜덤'이 있고 원본에 없는 사은품만 옵션코드 뒤에 붙입니다. 다른 사은품은 OMS에서 붙여주세요.",
+                  foreground="#888", font=("맑은 고딕", 8)).pack(anchor="w", pady=(4, 0))
+
         # ── 출력 폴더 영역 ──
         out_frame = ttk.LabelFrame(self, text="③ 기본 저장 폴더", padding=14)
         out_frame.pack(fill="x", pady=(0, 10))
@@ -2293,8 +2407,29 @@ class OrderTab(ttk.Frame):
         if path:
             self.input_path2_var.set(path)
 
+    def select_gift_file(self):
+        path = filedialog.askopenfilename(
+            title="사은품 파일 선택",
+            filetypes=[("엑셀/CSV 파일", "*.xls *.xlsx *.csv"), ("모든 파일", "*.*")]
+        )
+        if path:
+            self.gift_path_var.set(path)
+
+    def on_gift_toggle(self):
+        if self.gift_on_var.get():
+            self.gift_file_row.pack(fill="x")
+        else:
+            self.gift_file_row.pack_forget()
+            self.gift_path_var.set("")
+
     def on_platform_change(self, event=None):
         platform = self.platform_var.get()
+        if platform == "큐텐":
+            self.gift_check.pack(anchor="w", pady=(8, 0))
+        else:
+            self.gift_check.pack_forget()
+            self.gift_on_var.set(False)
+        self.on_gift_toggle()
         if platform == "라쿠텐":
             self.file_frame.config(text="② WMS 다운로드 파일 선택 (+ 라쿠텐은 원본파일도 필요)")
             self.raku_file_row.pack(fill="x")
@@ -2358,6 +2493,10 @@ class OrderTab(ttk.Frame):
         if platform == "라쿠텐" and not self.input_path2_var.get():
             messagebox.showwarning("입력 필요", "라쿠텐은 원본 파일도 함께 선택해주세요.")
             return
+        gift_path = self.gift_path_var.get() if platform == "큐텐" and self.gift_on_var.get() else ""
+        if platform == "큐텐" and self.gift_on_var.get() and not gift_path:
+            messagebox.showwarning("입력 필요", "랜덤 사은품을 추가하려면 사은품 파일도 선택해주세요.\n(추가하지 않으려면 체크를 풀어주세요)")
+            return
         if not brand:
             messagebox.showwarning("입력 필요", "브랜드를 선택해주세요. (없으면 '브랜드 관리' 탭에서 먼저 추가)")
             return
@@ -2400,10 +2539,12 @@ class OrderTab(ttk.Frame):
         self.log(f"입력 파일(WMS): {input_path}")
         if platform == "라쿠텐":
             self.log(f"입력 파일(원본): {self.input_path2_var.get()}")
+        if gift_path:
+            self.log(f"입력 파일(사은품): {gift_path}")
 
         thread = threading.Thread(
             target=self._run_process_worker,
-            args=(platform, brand, mode, input_path, output_folder, self.input_path2_var.get()),
+            args=(platform, brand, mode, input_path, output_folder, self.input_path2_var.get(), gift_path),
             daemon=True
         )
         thread.start()
@@ -2519,7 +2660,7 @@ class OrderTab(ttk.Frame):
         self.after(0, self.refresh_batch_status)
         self.after(0, self.app.refresh_batch_tab)
 
-    def _run_process_worker(self, platform, brand, mode, input_path, output_folder, input_path2=""):
+    def _run_process_worker(self, platform, brand, mode, input_path, output_folder, input_path2="", gift_path=""):
         try:
             if platform == "라쿠텐":
                 wms_df = read_wms_excel(input_path)
@@ -2625,6 +2766,31 @@ class OrderTab(ttk.Frame):
                     self.log(f"    - {e}")
                 if len(errors) > 30:
                     self.log(f"    ... 외 {len(errors) - 30}건 더 있음")
+
+            if gift_path:
+                # 분류보다 먼저 붙인다 — 랜덤 코드가 다르면 싱글·일괄에서도 다른 구성으로 나뉜다
+                try:
+                    gift = add_random_gifts(df_cleaned, read_wms_excel(gift_path))
+                except ValueError as e:
+                    self.log(f"❌ 랜덤 사은품 추가 실패 — 저장을 중단합니다: {e}")
+                    self.after(0, lambda m=str(e): messagebox.showerror("사은품 추가 실패 — 저장 중단", m))
+                    self._finish_run("🔴 오류")
+                    return
+                df_cleaned = gift["df"]
+                self.log(f"🎁 랜덤 사은품 추가: 주문 {gift['orders']:,}건에 {gift['added']:,}개")
+                if gift["skipped"]:
+                    self.log("    랜덤이 아니라서 붙이지 않은 사은품·상품 (OMS에서 붙이는지 확인):")
+                    for (code, name), n in gift["skipped"].items():
+                        self.log(f"    - {name} ({code}): {n:,}건")
+                if gift["check"]:
+                    self.log(f"⚠️ 직접 확인할 랜덤 사은품 {len(gift['check'])}건:")
+                    for line in gift["check"]:
+                        self.log(f"    - {line}")
+                    shown = "\n".join(gift["check"][:10])
+                    more = f"\n... 외 {len(gift['check']) - 10}건 (로그 확인)" if len(gift["check"]) > 10 else ""
+                    self.after(0, lambda m=shown + more: messagebox.showwarning(
+                        "랜덤 사은품 직접 확인",
+                        f"아래 주문은 랜덤 사은품을 붙이지 못했습니다. 직접 확인해주세요.\n\n{m}"))
 
             date_str = datetime.now().strftime("%Y%m%d")
             self.set_status("💾 저장 중...")
