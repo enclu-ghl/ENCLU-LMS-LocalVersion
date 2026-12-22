@@ -1,0 +1,155 @@
+import unittest
+from importlib.util import find_spec
+
+from PIL import ImageOps
+
+from ship_model import LabelData, LabelItem, fake_label
+from ship_render import (FORMATS, compose, fit_name, footer_texts, header_texts,
+                         name_font, paginate, render)
+
+HAS_ZBAR = find_spec("pyzbar") is not None
+need_zbar = unittest.skipUnless(HAS_ZBAR, "pyzbar 없음 — 판독 시험 못 함")
+
+
+def scan(img):
+    from pyzbar.pyzbar import ZBarSymbol, decode
+    return [r.data.decode() for r in decode(img.convert("L"), symbols=[ZBarSymbol.CODE128])]
+
+
+class RenderTest(unittest.TestCase):
+    def test_size(self):
+        self.assertEqual([render(fake_label(3), d)[0].size for d in (203, 300)],
+                         [(719, 480), (1063, 709)])
+
+    def test_no_item_lost(self):
+        for dpi in (203, 300):
+            for long in (False, True):
+                for n in range(1, 32):
+                    d = fake_label(n, long_names=long)
+                    pages = paginate(d, dpi)
+                    with self.subTest(dpi=dpi, long=long, n=n):
+                        self.assertEqual([r[0] for p in pages for r in p.rows], list(d.items))
+                        self.assertTrue(all(p.rows for p in pages))
+                        self.assertEqual([(p.index, p.count) for p in pages],
+                                         [(i + 1, len(pages)) for i in range(len(pages))])
+
+    @need_zbar
+    def test_all_formats(self):
+        for key, fmt in FORMATS.items():
+            for dpi in (203, 300):
+                for n in (1, 8, 31):
+                    d = fake_label(n, long_names=True)
+                    with self.subTest(key=key, dpi=dpi, n=n):
+                        self.assertEqual([r[0] for p in paginate(d, dpi, fmt) for r in p.rows],
+                                         list(d.items))
+                        for img in render(d, dpi, fmt):
+                            self.assertEqual(scan(img), [d.tracking_no])
+
+    @need_zbar
+    def test_compose_a4(self):
+        fmt = FORMATS["a4-8"]
+        cells = [render(fake_label(1, seq=i), 300, fmt)[0] for i in range(1, 11)]
+        sheets = list(compose(cells, 300, fmt))
+        self.assertEqual([s.size for s in sheets], [(2480, 3508)] * 2)
+        self.assertEqual([len(scan(s)) for s in sheets], [8, 2])
+        self.assertEqual(sorted(scan(sheets[0]) + scan(sheets[1])),
+                         [f"K{i:013d}" for i in range(1, 11)])
+
+    def test_compose_order(self):      # 왼쪽 위부터 오른쪽, 다음 줄
+        fmt = FORMATS["a4-8"]
+        cell = render(fake_label(1), 300, fmt)[0]
+        sheet = next(compose([cell], 300, fmt))
+        x0, y0, x1, y1 = ImageOps.invert(sheet.convert("L")).getbbox()
+        self.assertTrue(x1 <= sheet.width // 2 and y1 <= round(80 * 300 / 25.4))
+
+    def test_formats_fill_paper(self):
+        for f in FORMATS.values():
+            self.assertAlmostEqual(sum(f.row_mm), f.paper_mm[1])
+            self.assertLessEqual(f.cell_mm[1], min(f.row_mm))
+
+    def test_a4_uneven_rows(self):
+        fmt = FORMATS["a4-8"]
+        cells = [render(fake_label(31, seq=i), 300, fmt)[0] for i in range(1, 9)]
+        sheet = ImageOps.invert(next(compose(cells, 300, fmt)).convert("L"))
+
+        def px(mm):
+            return round(mm * 300 / 25.4)
+        for cut in (80, 148.5, 217):
+            self.assertIsNone(
+                sheet.crop((0, px(cut - 4) + 1, sheet.width, px(cut + 4) - 1)).getbbox())
+
+    def test_margin_blank(self):       # 모든 용지: 정한 여백 안쪽만 인쇄
+        for key, fmt in FORMATS.items():
+            for dpi in (203, 300):
+                m = round(fmt.margin_mm * dpi / 25.4)
+                for img in render(fake_label(31, long_names=True, reprint_count=2), dpi, fmt):
+                    x0, y0, x1, y1 = ImageOps.invert(img.convert("L")).getbbox()
+                    with self.subTest(key=key, dpi=dpi):
+                        self.assertTrue(x0 >= m and y0 >= m
+                                        and x1 <= img.width - m and y1 <= img.height - m)
+
+    def test_five_short_items_fit_one_page(self):
+        self.assertEqual(len(paginate(fake_label(5), 203)), 1)
+
+    def test_long_name_two_lines(self):
+        font = name_font(203)
+        lines = fit_name("가" * 55, font, 300)
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[-1].endswith("…"))
+        self.assertTrue(all(font.getlength(s) <= 300 for s in lines))
+
+    def test_name_edge_values(self):   # 줄바꿈·빈 이름이 와도 멈추지 않는다
+        font = name_font(203)
+        self.assertEqual(fit_name("샘플\n크림", font, 300), ("샘플 크림",))
+        self.assertEqual(fit_name("  ", font, 300), ("상품명 없음",))
+
+    def test_huge_values_do_not_crash(self):   # 긴 로케이션·큰 수량·긴 브랜드
+        base = fake_label(1)
+        d = LabelData(base.tracking_no, "KSE Light" * 3, "E", "1" * 40, "브랜드" * 10, "마켓" * 10,
+                      (LabelItem("A-1-2-3-4-5-6-7-8-9-10", "이름", 123456),
+                       LabelItem("ABCDEFGH-123456789-1-2", "이름", 1)),
+                      base.date, 12345, 30000, 12)
+        for fmt in FORMATS.values():
+            img = render(d, 203, fmt)[0]
+            m = round(fmt.margin_mm * 203 / 25.4)
+            x0, y0, x1, y1 = ImageOps.invert(img.convert("L")).getbbox()
+            self.assertTrue(x0 >= m and x1 <= img.width - m)
+
+    @need_zbar
+    def test_every_page_scans(self):
+        d = fake_label(31)
+        for dpi in (203, 300):
+            for dots in (None, 2):
+                for img in render(d, dpi, dots=dots):
+                    self.assertEqual(scan(img), [d.tracking_no])
+
+    def test_empty_items_rejected(self):
+        with self.assertRaises(ValueError):
+            render(fake_label(0), 203)
+
+    def test_header_texts(self):
+        self.assertFalse(any("재출력" in s for s in header_texts(fake_label(1))))
+        self.assertIn("재출력 2회", header_texts(fake_label(1, reprint_count=2)))
+
+    def test_footer_texts(self):
+        base = fake_label(5, seq=123, total=310, long_names=True)
+        items = tuple(LabelItem(i.location, i.name, q) for i, q in zip(base.items, (1, 1, 1, 2, 3)))
+        d = LabelData(base.tracking_no, base.service, base.region, base.order_no, base.brand,
+                      base.market, items, "2027-01-15", 123, 310)
+        from dataclasses import replace
+        p = paginate(d, 203)[0]
+        self.assertEqual(footer_texts(d, replace(p, index=1, count=2)),
+                         ("5종·총 8개", "123/310", "1/2장 · 다음 장 있음", "2027-01-15"))
+        self.assertEqual(footer_texts(d, replace(p, index=2, count=2))[2], "2/2장")
+
+    def test_barcode_must_leave_header_room(self):   # 막대가 넓어 머리글이 뭉개지면 거부
+        with self.assertRaises(ValueError):
+            render(fake_label(1), 203, dots=4)
+        for fmt in FORMATS.values():
+            for dpi in (203, 300):
+                for dots in (None, 2, 3):
+                    render(fake_label(1), dpi, fmt, dots)
+
+
+if __name__ == "__main__":
+    unittest.main()

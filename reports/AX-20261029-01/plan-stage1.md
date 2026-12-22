@@ -1,6 +1,6 @@
 # 송장 시스템 1단계(라벨 시험) 개발 계획
 
-작성: Claude, 2026-12-21 (작업번호 AX-20261029-01). 상태: **사용자 승인 (2026-12-21)**, 2027-01-04 시작.
+작성: Claude, 2026-12-21 (작업번호 AX-20261029-01). 상태: **사용자 승인 (2026-12-21)**. 사용자 요청으로 2026-12-22에 앞당겨 시작 - 작업 1~5 코드 구현(시험 38개 통과, Codex 검토로 스캔 방식·인쇄 영역 검사가 바뀜: `review-check.md`), 실제 프린터 정보 읽기(작업 4-4 뒷부분)와 작업 6은 pywin32 설치 승인 후.
 
 > **작업하는 에이전트에게:** superpowers:executing-plans로 작업 단위마다 순서대로 진행한다. 체크박스(`- [ ]`)로 진행을 표시한다.
 
@@ -57,7 +57,7 @@ def is_valid_tracking(value: str) -> bool                     # ^K[0-9]{13}$ 전
 def fake_label(n_items: int, seq: int = 1, total: int = 1, reprint_count: int = 0, long_names: bool = False) -> LabelData
 ```
 
-- [ ] **1. 실패하는 시험 작성**
+- [x] **1. 실패하는 시험 작성**
 ```python
 CASES = {"S": ("S",), "FA0605": ("FA0605",), "DI-15": ("DI", "15"), "TF-03-03": ("TF", "03", "03"),
          "AA-05-01-02": ("AA", "05", "01", "02"), " AA-05-01-02 ": ("AA", "05", "01", "02"),
@@ -74,9 +74,9 @@ def test_fake_label(self):
     d = fake_label(31, seq=7, total=20)
     self.assertEqual((len(d.items), d.tracking_no, d.seq), (31, "K0000000000007", 7))
 ```
-- [ ] **2. 실행해 실패 확인** — `ModuleNotFoundError: ship_model`
-- [ ] **3. `ship_model.py` 구현.** 나눈 칸 가운데 빈 칸이 있거나 5칸 이상이면 원래 값 하나로 돌려준다. `fake_label`의 송장번호는 `K` + `seq` 13자리, 로케이션은 1·2·3·4칸 형태를 번갈아 쓰고, `long_names=True`면 띄어쓰기 없는 55자 이름을 쓴다.
-- [ ] **4. 시험 통과 확인**
+- [x] **2. 실행해 실패 확인** — `ModuleNotFoundError: ship_model`
+- [x] **3. `ship_model.py` 구현.** 나눈 칸 가운데 빈 칸이 있거나 5칸 이상이면 원래 값 하나로 돌려준다. `fake_label`의 송장번호는 `K` + `seq` 13자리, 로케이션은 1·2·3·4칸 형태를 번갈아 쓰고, `long_names=True`면 띄어쓰기 없는 55자 이름을 쓴다.
+- [x] **4. 시험 통과 확인**
 - [ ] **5. 커밋** — `feat(송장): 라벨 자료 형식과 로케이션 칸 나누기 (AX-20261029-01)`
 
 ---
@@ -92,7 +92,7 @@ def module_dots(dpi: int) -> int                            # max(2, int(0.38 * 
 def draw_barcode(tracking_no: str, dpi: int, height_px: int, dots: int | None = None) -> Image.Image  # "1" 모드, 좌우 여백 포함
 ```
 
-- [ ] **1. 실패하는 시험 작성** (값은 2026-12-21 임시 코드로 확인함)
+- [x] **1. 실패하는 시험 작성** (값은 2026-12-21 임시 코드로 확인함)
 ```python
 def test_values(self):
     self.assertEqual(code128_values("K0000000000001"), [104, 43, 16, 99, 0, 0, 0, 0, 0, 1, 73, 106])
@@ -112,9 +112,9 @@ def test_decodes(self):                                      # dpi 203·300, 송
             img = draw_barcode(no, dpi, round(14 * dpi / 25.4)).convert("L")
             self.assertEqual([r.data.decode() for r in decode(img, symbols=[ZBarSymbol.CODE128])], [no])
 ```
-- [ ] **2. 실행해 실패 확인**
-- [ ] **3. 구현.** 시작 B(104) → `K` → 첫 숫자 → C 전환(99) → 나머지 12자리를 두 자리씩 → 검사값(가중합 mod 103) → 끝(106). 막대 폭 표는 CODE128 표준 107개를 상수로 두고, 개수가 107인지 불러올 때 확인한다.
-- [ ] **4. 시험 통과 확인.** 판독 시험이 건너뛰어졌다면 통과로 보고하지 않는다.
+- [x] **2. 실행해 실패 확인**
+- [x] **3. 구현.** 시작 B(104) → `K` → 첫 숫자 → C 전환(99) → 나머지 12자리를 두 자리씩 → 검사값(가중합 mod 103) → 끝(106). 막대 폭 표는 CODE128 표준 107개를 상수로 두고, 개수가 107인지 불러올 때 확인한다.
+- [x] **4. 시험 통과 확인.** 판독 시험이 건너뛰어졌다면 통과로 보고하지 않는다.
 - [ ] **5. 커밋** — `feat(송장): CODE128 바코드 (AX-20261029-01)`
 
 ---
@@ -140,7 +140,7 @@ def compose(cells: Iterable[Image.Image], dpi: int, fmt: LabelFormat) -> Iterato
 
 글자 크기(mm): 배송 서비스 4.0 · 로케이션·수량 3.2 · 상품명 2.6 · 나머지 2.4. 글꼴은 `malgunbd.ttf`(강조)와 `malgun.ttf`. 바깥 여백은 `margin_mm`, 바코드 높이 12mm. 칸 너비(mm): 로케이션 4칸 각 6.5, 수량 8, 나머지는 상품명. 다른 용지에서는 이 값에 `scale`을 곱한다(바코드 막대 폭은 곱하지 않는다). 시험 출력에서 조정할 값이므로 파일 위쪽에 상수로 모은다.
 
-- [ ] **1. 실패하는 시험 작성**
+- [x] **1. 실패하는 시험 작성**
 ```python
 def test_size(self):
     self.assertEqual([render(fake_label(3), d)[0].size for d in (203, 300)], [(719, 480), (1063, 709)])
@@ -198,11 +198,11 @@ def test_empty_items_rejected(self):
   `scan(img)`은 시험 파일 안의 도우미로, pyzbar로 읽은 CODE128 값 목록을 돌려준다(pyzbar가 없으면 해당 시험을 건너뜀으로 표시).
   `header_texts(data) -> list[str]`와 `footer_texts(data, page) -> tuple[str, str, str, str]`도 시험한다.
   처음 출력에는 "재출력" 글자가 없고 `reprint_count=2`면 `재출력 2회`가 있다. 바닥글은 `("5종·총 8개", "123/310", "1/2장 · 다음 장 있음", "2027-01-15")` 형식이고, 마지막 장은 `2/2장`이다.
-- [ ] **2. 실행해 실패 확인**
-- [ ] **3. 구현.** `fit_name`은 글자 단위로 줄을 바꾸고 폭은 `font.getlength`로 잰다. 행 높이는 이름이 한 줄이냐 두 줄이냐에 따라 달라지고, 남은 높이에 안 들어가면 다음 장으로 넘긴다. 로케이션이 1칸이면 4칸을 합쳐 그리고, 칸보다 넓은 글자는 들어갈 때까지 줄인다. 사은품은 이름 앞에 `[사은품] `을 붙인다. 회색 번짐이 없도록 처음부터 흑백(`"1"`)으로 그린다. `name_font(dpi)`를 제공한다.
+- [x] **2. 실행해 실패 확인**
+- [x] **3. 구현.** `fit_name`은 글자 단위로 줄을 바꾸고 폭은 `font.getlength`로 잰다. 행 높이는 이름이 한 줄이냐 두 줄이냐에 따라 달라지고, 남은 높이에 안 들어가면 다음 장으로 넘긴다. 로케이션이 1칸이면 4칸을 합쳐 그리고, 칸보다 넓은 글자는 들어갈 때까지 줄인다. 사은품은 이름 앞에 `[사은품] `을 붙인다. 회색 번짐이 없도록 처음부터 흑백(`"1"`)으로 그린다. `name_font(dpi)`를 제공한다.
   `compose`는 왼쪽 위 1번 칸부터 오른쪽, 다음 줄 순서로 채운다. 줄 위치는 `row_mm`을 누적한 뒤 픽셀로 바꾼다(반올림 오차가 쌓이지 않게). 낱장 용지(1칸)는 받은 이미지를 그대로 돌려준다. 여러 장짜리 송장은 이어지는 칸에 들어간다.
-- [ ] **4. 시험 통과 확인**
-- [ ] **5. 눈으로 확인:** 용지 5종마다 1·5·8·31줄, 긴 이름, 재출력 2회를 PNG로 만들어 칸 넘침·겹침을 본다. 사용자에게도 보낸다.
+- [x] **4. 시험 통과 확인**
+- [x] **5. 눈으로 확인:** 용지 5종마다 1·5·8·31줄, 긴 이름, 재출력 2회를 PNG로 만들어 칸 넘침·겹침을 본다. 사용자에게도 보낸다.
 - [ ] **6. 커밋** — `feat(송장): 용지 5종 라벨 그리기와 여러 장 나누기 (AX-20261029-01)`
 
 ---
@@ -222,7 +222,7 @@ def check_fits(info: PrinterInfo, image_px: tuple[int, int], margin_px: int) -> 
 def send(name: str, pages: Iterable[Image.Image], doc_name: str, paper_mm: tuple[float, float], backend=None) -> int   # 보낸 장수
 ```
 
-- [ ] **1. 실패하는 시험 작성.** 실제 프린터 대신 호출 순서를 기록하는 가짜 `backend`(`start_doc`, `start_page`, `draw`, `end_page`, `end_doc`, `abort`)를 쓴다.
+- [x] **1. 실패하는 시험 작성.** 실제 프린터 대신 호출 순서를 기록하는 가짜 `backend`(`start_doc`, `start_page`, `draw`, `end_page`, `end_doc`, `abort`)를 쓴다.
 ```python
 def test_send_order(self):
     b = FakeBackend(); self.assertEqual(send("P", [img, img], "t", (90, 60), backend=b), 2)
@@ -235,9 +235,9 @@ def test_too_small_paper(self):                              # 여백(2mm=16px)�
     check_fits(PrinterInfo("P", 203, (703, 470)), (719, 480), 16)
     with self.assertRaises(PrintError): check_fits(PrinterInfo("P", 203, (600, 480)), (719, 480), 16)
 ```
-- [ ] **2. 실행해 실패 확인**
-- [ ] **3. 구현.** pywin32로 용지 크기(`paper_mm`×10, 0.1mm 단위)를 **이번 출력에만** 지정하고, 프린터의 기본 설정은 바꾸지 않는다. 이미지는 늘리거나 줄이지 않고 점 대 점으로 보낸다(막대 폭 유지). `import win32print`는 함수 안에서 하고, 없으면 설치 방법을 담은 `PrintError`를 낸다.
-- [ ] **4. 시험 통과 확인.** 이어서 `open_info`로 실제 프린터 정보를 읽어 위 프린터 표와 비교한다(출력하지 않음).
+- [x] **2. 실행해 실패 확인**
+- [x] **3. 구현.** pywin32로 용지 크기(`paper_mm`×10, 0.1mm 단위)를 **이번 출력에만** 지정하고, 프린터의 기본 설정은 바꾸지 않는다. 이미지는 늘리거나 줄이지 않고 점 대 점으로 보낸다(막대 폭 유지). `import win32print`는 함수 안에서 하고, 없으면 설치 방법을 담은 `PrintError`를 낸다.
+- [ ] **4. 시험 통과 확인(완료).** 이어서 `open_info`로 실제 프린터 정보를 읽어 위 프린터 표와 비교한다(출력하지 않음).
 - [ ] **5. 커밋** — `feat(송장): Windows 라벨 프린터 전송 (AX-20261029-01)`
 
 ---
@@ -256,7 +256,7 @@ def test_too_small_paper(self):                              # 여백(2mm=16px)�
 
 **제공:** `judge_scan(raw: str, expected: set[str]) -> str` (`"정상"`, `"중복"`은 호출 쪽에서 판정, `"다른 번호"`, `"한/영 확인"`, `"형식 오류"`)
 
-- [ ] **1. 실패하는 시험 작성**
+- [x] **1. 실패하는 시험 작성**
 ```python
 def test_judge(self):
     e = {"K0000000000001"}
@@ -269,9 +269,9 @@ def test_print_needs_yes(self):                              # send를 가짜로
 def test_count_limit(self):
     with self.assertRaises(SystemExit): main(["print", "--printer", "P", "--count", "301", "--yes"])
 ```
-- [ ] **2. 실행해 실패 확인**
-- [ ] **3. 구현.** `print`는 `--dots`를 `render(..., dots=None)`에 전달한다(작업 3의 `render`에 `dots: int | None = None`을 마지막 인자로 추가하고 `draw_barcode`로 넘긴다). 모두 보내면 "보낸 시간"을 표시하고, 마지막 장이 나온 순간 Enter를 누르게 해 실제 걸린 시간과 시간당 장수를 `out/print_<시각>.csv`에 남긴다.
-- [ ] **4. 전체 시험 통과 확인**
+- [x] **2. 실행해 실패 확인**
+- [x] **3. 구현.** `print`는 `--dots`를 `render(..., dots=None)`에 전달한다(작업 3의 `render`에 `dots: int | None = None`을 마지막 인자로 추가하고 `draw_barcode`로 넘긴다). 모두 보내면 "보낸 시간"을 표시하고, 마지막 장이 나온 순간 Enter를 누르게 해 실제 걸린 시간과 시간당 장수를 `out/print_<시각>.csv`에 남긴다.
+- [x] **4. 전체 시험 통과 확인**
 - [ ] **5. 커밋** — `feat(송장): 라벨 시험 도구 (AX-20261029-01)`
 
 ---

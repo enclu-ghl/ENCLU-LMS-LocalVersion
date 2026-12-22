@@ -55,3 +55,6 @@ _local_db/*.sql
 *.before_cutover
 _local_db/*_state.json
 _local_db/*.tmp
+
+# 송장 라벨 시험 결과(PNG·CSV)
+송장 시스템/out/
