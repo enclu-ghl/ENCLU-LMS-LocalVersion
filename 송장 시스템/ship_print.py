@@ -83,6 +83,12 @@ def check_fits(info: PrinterInfo, image_px: tuple[int, int], margin_px: int) -> 
                              "프린터 용지 설정을 확인하세요.")
 
 
+def to_dib(image: Image.Image):
+    """프린터로 보낼 그림. 흑백("1") 그대로 넘기면 흰색이 거의 검정이 되므로 회색조로 바꾼다."""
+    from PIL import ImageWin
+    return ImageWin.Dib(image.convert("L"))
+
+
 class _GdiBackend:
     def __init__(self):
         self.wc, self.wg, self.wp = _win32()
@@ -100,7 +106,7 @@ class _GdiBackend:
     def draw(self, image):
         from PIL import ImageWin
         x, y = -self.offset[0], -self.offset[1]              # 종이 모서리 기준으로 맞춤
-        ImageWin.Dib(image).draw(ImageWin.HDC(self.dc), (x, y, x + image.width, y + image.height))
+        to_dib(image).draw(ImageWin.HDC(self.dc), (x, y, x + image.width, y + image.height))
 
     def end_page(self):
         self.wp.EndPage(self.dc)

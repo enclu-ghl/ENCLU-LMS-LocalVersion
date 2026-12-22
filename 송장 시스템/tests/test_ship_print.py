@@ -2,7 +2,7 @@ import unittest
 
 from PIL import Image
 
-from ship_print import PrinterInfo, PrintError, check_fits, send
+from ship_print import PrinterInfo, PrintError, check_fits, send, to_dib
 
 img = Image.new("1", (719, 480), 1)
 
@@ -72,6 +72,12 @@ class PrintTest(unittest.TestCase):
         with self.assertRaises(PrintError):
             check_fits(PrinterInfo("P", 203, (719, 460), (0, 20)), (719, 480), 16)
         check_fits(PrinterInfo("P", 203, (687, 448), (16, 16)), (719, 480), 16)
+
+    def test_white_stays_white(self):                # 흑백 그림의 흰색이 검게 인쇄되던 오류
+        im = Image.new("1", (64, 4), 1)
+        im.putpixel((0, 3), 0)
+        data = to_dib(im).tobytes()
+        self.assertEqual((data.count(255), data.count(0)), (64 * 4 - 1, 1))
 
 
 if __name__ == "__main__":
