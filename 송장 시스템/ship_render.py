@@ -208,6 +208,11 @@ def header_texts(data: LabelData) -> list[str]:
     return texts
 
 
+def fit_cart(text: str, font, room: int) -> str:
+    """장바구니번호가 길어 글자가 너무 작아지면(80% 미만) 앞말을 빼고 번호만 크게 찍는다."""
+    return text if font.getlength(text) * 0.8 <= room else text.split(" ", 1)[-1]
+
+
 def header_room(data: LabelData, dpi: int, fmt: LabelFormat, dots: int | None = None) -> int:
     """바코드 오른쪽 머리글이 쓸 수 있는 폭."""
     lay = _layout(dpi, fmt)
@@ -274,6 +279,8 @@ def _draw_page(data: LabelData, page: Page, dpi: int, fmt: LabelFormat, dots: in
                 sx = tx + min(room, round(_font(size, True).getlength(_clean(data.dong)))) + 3 * pad
             _put(draw, (sx, y, right, y + h), text, px(SERVICE_MM), bold=True)
         else:
+            if text.startswith("장바구니 "):
+                text = fit_cart(text, small_font(dpi, fmt.scale), right - tx)
             _put(draw, (tx, y, right, y + h), text, size)
         y += h
 

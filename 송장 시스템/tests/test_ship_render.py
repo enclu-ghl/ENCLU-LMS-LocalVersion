@@ -5,7 +5,7 @@ from importlib.util import find_spec
 from PIL import ImageChops, ImageOps
 
 from ship_model import LabelData, LabelItem, fake_label
-from ship_render import (FORMATS, compose, fit_name, footer_texts, header_room, header_texts,
+from ship_render import (FORMATS, compose, fit_cart, fit_name, footer_texts, header_room, header_texts,
                          name_font, paginate, render, small_font)
 
 HAS_ZBAR = find_spec("pyzbar") is not None
@@ -195,6 +195,15 @@ class RenderTest(unittest.TestCase):
                 for text in header_texts(d)[1:3]:
                     with self.subTest(key=key, dpi=dpi, text=text):
                         self.assertLessEqual(font.getlength(text), room)
+
+    def test_long_cart_no_keeps_readable_size(self):   # 26자 장바구니번호는 앞말을 빼고 크게 찍는다
+        no = "000000-00000000-0000000000"
+        d = replace(fake_label(1), cart_no=no)
+        for dpi in (203, 300):
+            room = header_room(d, dpi, FORMATS["90x60"])
+            self.assertEqual(fit_cart(f"장바구니 {no}", small_font(dpi), room), no)
+            self.assertEqual(fit_cart("장바구니 000000001", small_font(dpi), room), "장바구니 000000001")
+            self.assertLessEqual(small_font(dpi).getlength(no) * 0.7, room)
 
     def test_seven_short_rows_kept(self):     # 머리글에 줄을 더해도 90×60에 7줄이 들어간다
         for dpi in (203, 300):
