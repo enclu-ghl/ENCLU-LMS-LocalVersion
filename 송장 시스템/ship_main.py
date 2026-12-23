@@ -20,7 +20,8 @@ import ship_store as store
 from ship_app import COLORS, FONT, OK, WARN, App, BLOCK
 from ship_db import DbError, connect
 from ship_files import Waybill
-from ship_items import DEFAULT_SORT, SORTS
+from ship_filter import ALL, CHOICES, TEXTS, Filter
+from ship_items import DEFAULT_SORT, SORTS, natural_key
 from ship_job import PAPERS, Control, print_one, run_job
 from ship_render import FORMATS, mm_px, render_separator
 from ship_store import CHECK, READY, STOP, WAITING, StoreError
@@ -244,6 +245,13 @@ class Main:
         self.p_printer, self.p_paper, self.p_sort = self._options(right, printers)
         self.include = tk.BooleanVar(value=False)
         ttk.Checkbutton(right, text="이지어드민 확인 전 송장도 뽑기\n(기록에 남습니다)", variable=self.include, command=self._count).pack(anchor="w", pady=(0, 8))
+        row = ttk.Frame(right)
+        row.pack(fill="x", pady=(0, 8))
+        ttk.Label(row, text="앞에서", font=(FONT, 10)).pack(side="left")
+        self.limit = tk.StringVar()
+        ttk.Entry(row, textvariable=self.limit, width=7, font=(FONT, 10), justify="right").pack(side="left", padx=6)
+        ttk.Label(row, text="건만 (비우면 전부)", font=(FONT, 10)).pack(side="left")
+        self.limit.trace_add("write", lambda *a: self._count())
         self.print_btn = ttk.Button(right, text="고른 묶음 출력", style="Ship.TButton", command=self.start_print)
         self.print_btn.pack(fill="x")
         row = ttk.Frame(right)
@@ -266,7 +274,27 @@ class Main:
         ttk.Button(head, text="모두 고르기", command=lambda: self.groups.selection_set(self.groups.get_children())).pack(side="right")
         self.refresh_btn = ttk.Button(head, text="새로 고침", command=self.refresh)
         self.refresh_btn.pack(side="right", padx=8)
-        frame, self.groups = self._tree(left, [("동", 70, False), ("판매처", 200, True), ("구분", 60, False), *((s, 120, False) for s in STATES)], 9, "extended")
+        self.cond = {k: tk.StringVar(value=ALL if k in CHOICES else "") for k in (*CHOICES, *TEXTS)}
+        self.boxes, self.applied = {}, Filter()
+        for names in (tuple(CHOICES), tuple(TEXTS)):
+            bar = ttk.Frame(left)
+            bar.pack(fill="x", pady=(0, 6))
+            for n, name in enumerate(names):
+                cell = ttk.Frame(bar)
+                cell.grid(row=0, column=n, sticky="ew", padx=(0, 6))
+                bar.columnconfigure(n, weight=1, uniform="cond")
+                hint = f" ({TEXTS[name]})" if name in TEXTS else ""
+                ttk.Label(cell, text=name + hint, font=(FONT, 8)).pack(anchor="w")
+                if name in CHOICES:
+                    w = self.boxes[name] = ttk.Combobox(cell, textvariable=self.cond[name], values=[ALL], state="readonly", width=8, font=(FONT, 9))
+                    w.bind("<<ComboboxSelected>>", lambda e: self.apply_filter())
+                else:
+                    w = ttk.Entry(cell, textvariable=self.cond[name], width=8, font=(FONT, 9))
+                    w.bind("<Return>", lambda e: self.apply_filter())
+                w.pack(fill="x")
+        ttk.Button(head, text="조건 지우기", command=self.clear_filter).pack(side="right")
+        ttk.Button(head, text="조건 적용", command=self.apply_filter).pack(side="right", padx=8)
+        frame, self.groups = self._tree(left, [("동", 70, False), ("판매처", 200, True), ("구분", 60, False), *((s, 120, False) for s in STATES)], 6, "extended")
         frame.pack(fill="both", expand=True)
         self.groups.bind("<<TreeviewSelect>>", lambda e: self._count())
         self.odd_title = tk.StringVar()
@@ -284,7 +312,7 @@ class Main:
         frame, self.jobs = self._tree(left, [("묶음", 60, False), ("시작", 110, False), ("상태", 100, False), ("전체", 60, False), ("보냄", 60, False),
                                              ("불확실", 60, False), ("프린터", 160, True), ("용지", 70, False), ("사람", 80, False)], 5)
         frame.pack(fill="both", expand=True)
-        self.rows, self.wms, self.job_of = [], {}, {}
+        self.rows, self.shown, self.wms, self.job_of, self.group_of = [], [], {}, {}, {}
 
     def refresh(self):
         self.refresh_btn.configure(state="disabled")
@@ -301,11 +329,31 @@ class Main:
 
     def show_groups(self, got):
         self.rows, self.wms, jobs = got
-        self.refresh_btn.configure(state="normal")
-        for tree in (self.groups, self.odd, self.jobs):
+        self.refresh_btn.configure(state="disabled" if self.control else "normal")
+        self.jobs.delete(*self.jobs.get_children())
+        self.job_of = {self.jobs.insert("", "end", values=(j.id, f"{j.started_at.astimezone():%m-%d %H:%M}", JOB_STATES[j.status], f"{len(j.plan):,}",
+                                                            f"{sent:,}", f"{unsure:,}", j.printer, j.paper, j.actor)): j for j, sent, unsure in jobs}
+        for name, box in self.boxes.items():                   # 고른 값이 목록에서 사라져도 조건은 그대로 둔다(전체로 바뀌면 더 많이 나온다)
+            box.configure(values=[ALL, *sorted({CHOICES[name](s) for s in self.rows}, key=natural_key)])
+        self.apply_filter()
+
+    def clear_filter(self):
+        for name, var in self.cond.items():
+            var.set(ALL if name in CHOICES else "")
+        self.apply_filter()
+
+    def apply_filter(self):
+        """조건에 맞는 송장만 묶음으로 보인다. 잘못 적은 조건이면 아무것도 고를 수 없게 비운다."""
+        error = ""
+        try:
+            self.applied = Filter.read({k: v.get() for k, v in self.cond.items()})
+            self.shown = self.applied.pick(self.rows)
+        except StoreError as e:
+            self.applied, self.shown, error = None, [], str(e)
+        for tree in (self.groups, self.odd):
             tree.delete(*tree.get_children())
         counts, self.group_of, odd = {}, {}, 0
-        for s in self.rows:
+        for s in self.shown:
             state, why = store.state_of(s, self.wms)
             counts.setdefault(self._key(s), dict.fromkeys(STATES, 0))[state] += 1
             if state in (CHECK, STOP):
@@ -317,15 +365,29 @@ class Main:
         for key, c in counts.items():
             iid = self.groups.insert("", "end", values=(key[0] or "미등록", *key[1:], *(f"{c[s]:,}" for s in STATES)))
             self.group_of[iid] = (key, c)
-        self.job_of = {self.jobs.insert("", "end", values=(j.id, f"{j.started_at.astimezone():%m-%d %H:%M}", JOB_STATES[j.status], f"{len(j.plan):,}",
-                                                            f"{sent:,}", f"{unsure:,}", j.printer, j.paper, j.actor)): j for j, sent, unsure in jobs}
         self._count()
+        if error and not self.control:
+            self._print_say(error, error=True)
+
+    def _limit(self) -> int | None:
+        text = self.limit.get().strip()
+        if not text:
+            return None
+        if not text.isdecimal() or not int(text):
+            raise StoreError("'앞에서 n건만'에는 1 이상의 숫자를 넣어 주세요.")
+        return int(text)
 
     def _count(self):
         picked = [self.group_of[i][1] for i in self.groups.selection() if i in self.group_of]
         n, w = sum(c[READY] for c in picked), sum(c[WAITING] for c in picked)
+        n += w if self.include.get() else 0
+        try:
+            limit = self._limit()
+        except StoreError as e:
+            self._print_say(str(e), error=True)
+            return
         if not self.control:
-            self.p_text.set(f"뽑을 송장 {n + (w if self.include.get() else 0):,}건" + (f" · 확인 전 {w:,}건" + (" 포함" if self.include.get() else " 제외") if w else "")
+            self._print_say(f"뽑을 송장 {n:,}건" + (f" 중 앞에서 {limit:,}건" if limit and limit < n else "") + (f" · 확인 전 {w:,}건" + (" 포함" if self.include.get() else " 제외") if w else "")
                             if picked else "왼쪽에서 묶음을 고르세요.")
 
     def _print_say(self, text, error=False):
@@ -390,18 +452,36 @@ class Main:
 
     def start_print(self):
         keys = {self.group_of[i][0] for i in self.groups.selection() if i in self.group_of}
-        rows = [s for s in self.rows if self._key(s) in keys]
+        rows = [s for s in self.shown if self._key(s) in keys]
+        try:
+            limit, now = self._limit(), Filter.read({k: v.get() for k, v in self.cond.items()})
+        except StoreError as e:
+            self._print_say(str(e), error=True)
+            return
+        if now != self.applied:                                # 적어 놓고 적용하지 않은 조건으로 더 많이 뽑는 것을 막는다
+            self.apply_filter()
+            self._print_say("바뀐 조건을 적용했습니다. 묶음을 다시 고르고 건수를 확인하세요.", error=True)
+            return
         if not rows:
             self._print_say("왼쪽에서 묶음을 고르세요.", error=True)
             return
         printer, paper, item_sort, session = self.p_printer.get(), self.p_paper.get(), self._sort_key(self.p_sort), self.session
         allow, actor = (READY, WAITING) if self.include.get() else (READY,), session.name
 
+        count = sum(store.state_of(s, self.wms)[0] in allow for s in rows)
+        count = min(count, limit or count)
+        if not printer or not count:
+            self._print_say("프린터를 고르세요." if not printer else "고른 묶음에 지금 뽑을 수 있는 송장이 없습니다.", error=True)
+            return
+        if not messagebox.askokcancel("출력 확인", f"송장 {count:,}건을 '{printer}'({paper})로 뽑습니다.\n조건: {now if now.values else '없음'}\n\n"
+                                      "다른 곳(KSE 등)에서 이미 뽑은 송장이 아닌지 확인하세요.", parent=self.root):
+            return
+
         def proceed():
             def work(conn, control):
                 dpi, send = open_sender(printer, paper)
                 state = store.current_states(conn, [s.waybill.tracking_no for s in rows])      # 화면을 띄운 뒤 바뀐 것을 뺀다
-                plan = [s.waybill.tracking_no for s in rows if state[s.waybill.tracking_no][0] in allow]
+                plan = [s.waybill.tracking_no for s in rows if state[s.waybill.tracking_no][0] in allow][:limit]
                 if not plan:
                     raise StoreError("고른 묶음에 지금 뽑을 수 있는 송장이 없습니다.")
                 with conn, conn.cursor() as cur:

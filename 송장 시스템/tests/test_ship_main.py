@@ -113,6 +113,54 @@ class MainTest(StoreCase):
         self.wait()
         self.assertEqual(self.labels()[1:], [(no(5), "first", True)])
 
+    def test_filter_and_limit(self):
+        self.save(*[bill(n, loc="B-1" if n > 6 else "A-1") for n in range(1, 11)])
+        for n in range(1, 11):
+            self.wms(n)
+        self.enter()
+        self.show_print()
+        self.m.cond["로케이션"].set("a-")
+        self.m.start_print()                                     # 적었지만 적용하지 않은 조건
+        self.assertIn("다시 고르고", self.m.p_text.get())
+        self.assertEqual(self.sheets, [])
+        self.m.groups.selection_set(self.m.groups.get_children())
+        self.m.limit.set("5")
+        self.root.update()
+        self.assertEqual(self.m.p_text.get(), "뽑을 송장 6건 중 앞에서 5건")
+        self.m.start_print()
+        self.wait()
+        self.assertIn("송장 5건", self.asked[-1][1])
+        self.assertEqual([n for n, _, _ in self.labels()], [no(n) for n in range(1, 6)])
+        self.assertEqual(self.m.cond["로케이션"].get(), "a-")       # 새로 고쳐도 조건은 남는다
+        self.assertEqual([s.waybill.tracking_no for s in self.m.shown], [no(6)])
+
+    def test_bad_condition_prints_nothing(self):
+        self.save(bill(1))
+        self.wms(1)
+        self.enter()
+        self.show_print()
+        for var, bad in ((self.m.cond["총수량"], "많이"), (self.m.limit, "0"), (self.m.limit, "다섯")):
+            var.set(bad)
+            self.m.start_print()
+            var.set("")
+        self.m.cond["총수량"].set("5-2")
+        self.m.apply_filter()
+        self.assertEqual(self.m.groups.get_children(), ())
+        self.wait()
+        self.assertEqual((self.sheets, self.labels()), ([], []))
+        self.m.clear_filter()
+        self.assertEqual(len(self.m.groups.get_children()), 1)
+
+    def test_not_confirmed(self):
+        self.save(bill(1))
+        self.wms(1)
+        self.enter()
+        self.show_print()
+        self.answer = False
+        self.m.start_print()
+        self.wait()
+        self.assertEqual((self.asked[-1][0], self.sheets, self.labels()), ("출력 확인", [], []))
+
     def test_reregistered_after_screen_opened(self):              # 화면을 띄운 뒤 같은 주문이 새 송장번호로 들어옴
         self.save(bill(1, orders=("77",)), bill(2))
         self.wms(1), self.wms(2)
@@ -239,7 +287,7 @@ class MainTest(StoreCase):
         self.m.p_paper.set("100x80")
         self.m.start_print()
         self.wait()
-        self.assertEqual((len(self.sheets), [t for t, _ in self.asked], self.papers), (3, ["용지 확인"] * 2, {"가짜 프린터": "100x80"}))
+        self.assertEqual((len(self.sheets), [t for t, _ in self.asked], self.papers), (3, ["출력 확인", "용지 확인", "용지 확인"], {"가짜 프린터": "100x80"}))
 
     def test_paper_refused(self):
         self.save(bill(1))
