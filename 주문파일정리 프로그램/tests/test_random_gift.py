@@ -83,10 +83,20 @@ class AddRandomGifts(unittest.TestCase):
         self.assertEqual(self.codes(r), ["A"])
         self.assertEqual(len(r["check"]), 1)
 
-    def test_unmatched_order_stops(self):
-        for g in (gifts(("9", "C1", "[랜덤] 가", "R1", "1")), gifts(("1", "C9", "[랜덤] 가", "R1", "1"))):
-            with self.assertRaisesRegex(ValueError, "원본 파일에 없는 주문"):
-                self.run_add(orders(("1", "C1", "1", "A")), g)
+    def test_unmatched_order_is_skipped(self):
+        # 원본에 있는 주문에만 붙이고, 없는 주문은 넘긴다 (사용자, 2026-12-23)
+        r = self.run_add(orders(("1", "C1", "1", "A"), ("2", "C2", "1", "B")),
+                         gifts(("9", "C1", "[랜덤] 가", "R9", "1"), ("1", "C9", "[랜덤] 가", "R8", "1"),
+                               ("2", "C2", "[랜덤] 가", "R1", "1"), ("8", "C8", "[랜덤] 가", "", "1")))
+        self.assertEqual(self.codes(r), ["A", "B,R1"])
+        self.assertEqual((r["added"], r["orders"], r["matched"]), (1, 1, 1))
+        self.assertEqual(r["unmatched"], ["9", "1", "8"])
+        self.assertEqual(r["check"], [])
+
+    def test_nothing_matched_changes_nothing(self):
+        r = self.run_add(orders(("1", "C1", "1", "A")), gifts(("9", "C9", "[랜덤] 가", "R1", "1")))
+        self.assertEqual(self.codes(r), ["A"])
+        self.assertEqual((r["added"], r["matched"]), (0, 0))
 
     def test_unmatched_order_without_random_is_ignored(self):
         r = self.run_add(orders(("1", "C1", "1", "A")),
@@ -99,13 +109,27 @@ class AddRandomGifts(unittest.TestCase):
             self.run_add(o, o)
         with self.assertRaisesRegex(ValueError, "랜덤"):
             self.run_add(o, gifts(("1", "C1", "본품", "A", "1")))
-        with self.assertRaisesRegex(ValueError, "옵션명"):
-            self.run_add(o, gifts(("1", "C1", "[랜덤] 가", "", "1")))
 
-    def test_duplicate_order_row_stops(self):
-        with self.assertRaisesRegex(ValueError, "두 번 이상"):
-            self.run_add(orders(("1", "C1", "1", "A"), ("1", "C1", "1", "B")),
-                         gifts(("1", "C1", "[랜덤] 가", "R1", "1")))
+    def test_blank_gift_code_is_reported_and_others_are_added(self):
+        r = self.run_add(orders(("1", "C1", "1", "A"), ("2", "C2", "1", "B")),
+                         gifts(("1", "C1", "[랜덤] 가", "", "1"), ("2", "C2", "[랜덤] 가", "R1", "1")))
+        self.assertEqual(self.codes(r), ["A", "B,R1"])
+        self.assertEqual(len(r["check"]), 1)
+        self.assertIn("옵션명", r["check"][0])
+
+    def test_duplicate_order_row_is_reported_and_others_are_added(self):
+        r = self.run_add(orders(("1", "C1", "1", "A"), ("1", "C1", "1", "B"), ("2", "C2", "1", "D")),
+                         gifts(("1", "C1", "[랜덤] 가", "R1", "1"), ("2", "C2", "[랜덤] 가", "R1", "1")))
+        self.assertEqual(self.codes(r), ["A", "B", "D,R1"])
+        self.assertEqual(len(r["check"]), 1)
+        self.assertIn("두 번 이상", r["check"][0])
+
+    def test_large_partial_match(self):     # 원본 3,000건 중 절반만 사은품 파일에 있고, 없는 주문 3,000건이 섞임
+        o = orders(*[(str(i), f"C{i // 2}", "1", f"A{i % 7}") for i in range(3000)])
+        g = gifts(*[(str(i), f"C{i // 2}", "[랜덤] 가", f"R{i % 5}", "1") for i in range(0, 6000, 2)])
+        r = self.run_add(o, g)
+        self.assertEqual(self.codes(r), [f"A{i % 7}" + (f",R{i % 5}" if i % 2 == 0 else "") for i in range(3000)])
+        self.assertEqual((r["added"], len(r["unmatched"]), r["check"]), (1500, 1500, []))
 
 
 class FakeApp:
@@ -194,10 +218,18 @@ class Screen(unittest.TestCase):
         self.run_worker(fsg.MODES[0], orders(("1", "C1", "1", "A+B")), None)
         self.assertEqual(self.result("정리"), ["A,B"])
 
-    def test_unmatched_saves_nothing(self):
+    def test_partly_matched_saves_without_error(self):
+        self.run_worker(fsg.MODES[0], orders(("1", "C1", "1", "A")),
+                        gifts(("9", "C9", "[랜덤] 가", "R1", "1"), ("1", "C1", "[랜덤] 가", "R1", "1")))
+        self.assertEqual(self.result("정리"), ["A,R1"])
+        self.box.showerror.assert_not_called()
+        self.box.showwarning.assert_not_called()
+
+    def test_nothing_matched_saves_but_warns(self):   # 다른 날짜 파일을 고른 경우를 모르고 지나가지 않게
         self.run_worker(fsg.MODES[0], orders(("1", "C1", "1", "A")), gifts(("9", "C9", "[랜덤] 가", "R1", "1")))
-        self.assertIsNone(self.result("정리"))
-        self.box.showerror.assert_called_once()
+        self.assertEqual(self.result("정리"), ["A"])
+        self.box.showerror.assert_not_called()
+        self.box.showwarning.assert_called_once()
 
     def test_check_items_are_in_popup(self):
         self.run_worker(fsg.MODES[0], orders(("1", "C1", "2", "A")), gifts(("1", "C1", "[랜덤] 가", "R1", "1")))

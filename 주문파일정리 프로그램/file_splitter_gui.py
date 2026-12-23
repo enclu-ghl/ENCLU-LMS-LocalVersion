@@ -735,8 +735,9 @@ def add_random_gifts(df, gift_df):
 
     반환: {"df", "added": 붙인 개수, "orders": 붙은 주문 수,
            "skipped": {(코드, 상품명): 건수} 랜덤이 아니라 붙이지 않은 것,
-           "check": [사람이 직접 확인할 내용]}
-    파일이 잘못됐거나 짝을 못 찾으면 ValueError — 일부만 붙은 파일을 만들지 않는다.
+           "check": [사람이 직접 확인할 내용], "matched": 원본에 있던 랜덤 주문 수,
+           "unmatched": [원본에 없어 넘긴 주문번호]}
+    원본에 있는 주문에만 붙이고 없는 주문은 넘긴다(사용자, 2026-12-23). 파일 종류가 틀리면 ValueError.
     """
     missing = [c for c in GIFT_FILE_COLUMNS if c not in gift_df.columns]
     if missing:
@@ -750,10 +751,6 @@ def add_random_gifts(df, gift_df):
     is_random = gift_df["상품명"].str.contains(RANDOM_GIFT_WORD, regex=False)
     if not is_random.any():
         raise ValueError(f"사은품 파일에 상품명이 '{RANDOM_GIFT_WORD}'인 줄이 없습니다. 파일을 확인해주세요.")
-    blank = gift_df.index[is_random & (gift_df["옵션명"] == "")]
-    if len(blank):
-        raise ValueError("사은품 파일의 랜덤 사은품에 옵션명이 비어 있습니다: "
-                         + ", ".join(f"{i + 2}행" for i in blank[:10]))
 
     positions = {}
     for idx in df.index:
@@ -762,19 +759,15 @@ def add_random_gifts(df, gift_df):
 
     random_keys = list(dict.fromkeys(zip(gift_df.loc[is_random, "주문번호"], gift_df.loc[is_random, "주문상세번호"])))
     unmatched = [k[0] for k in random_keys if k not in positions]
-    if unmatched:
-        more = f" 외 {len(unmatched) - 10}건" if len(unmatched) > 10 else ""
-        raise ValueError(f"사은품 파일에 원본 파일에 없는 주문이 {len(unmatched)}건 있습니다.\n"
-                         f"주문번호: {', '.join(unmatched[:10])}{more}\n\n"
-                         "같은 날짜·같은 브랜드의 파일인지 확인해주세요. (파일은 저장되지 않았습니다)")
-    repeated = [k[0] for k in random_keys if len(positions[k]) > 1]
-    if repeated:
-        raise ValueError(f"원본 파일에 같은 주문번호가 두 번 이상 있어 어디에 붙일지 정할 수 없습니다: {', '.join(repeated[:10])}")
 
     added, added_orders, skipped, check = 0, 0, {}, []
     for key, lines in gift_df.assign(__random__=is_random).groupby(["주문번호", "주문상세번호"], sort=False):
         if key not in positions:
-            continue  # 랜덤 사은품이 없는 주문 — 붙일 것이 없다
+            continue  # 원본에 없는 주문 — 넘긴다
+        if len(positions[key]) > 1:
+            if lines["__random__"].any():
+                check.append(f"주문번호 {key[0]}: 원본에 같은 주문이 두 번 이상 있어 어디에 붙일지 정할 수 없음")
+            continue
         idx = positions[key][0]
         order_qty = pd.to_numeric(df.at[idx, "수량"], errors="coerce")
         have = {}
@@ -785,7 +778,9 @@ def add_random_gifts(df, gift_df):
         for line in lines.sort_values("__random__", kind="stable").to_dict("records"):
             code, name = line["옵션명"], line["상품명"]
             qty = pd.to_numeric(line["주문수량"], errors="coerce")
-            if have.get(code):
+            if line["__random__"] and not code:
+                check.append(f"주문번호 {key[0]}: {name} — 사은품 파일의 옵션명이 비어 있어 붙이지 않음")
+            elif have.get(code):
                 n = have[code].pop(0)
                 if line["__random__"] and qty > order_qty * n:
                     check.append(f"주문번호 {key[0]}: {name} ({code}) — 이미 있는 코드인데 사은품 파일 수량({qty:g})이 더 많음")
@@ -801,7 +796,8 @@ def add_random_gifts(df, gift_df):
             df.at[idx, "판매자옵션코드"] = ",".join([str(df.at[idx, "판매자옵션코드"])] + new_codes)
             added += len(new_codes)
             added_orders += 1
-    return {"df": df, "added": added, "orders": added_orders, "skipped": skipped, "check": check}
+    return {"df": df, "added": added, "orders": added_orders, "skipped": skipped, "check": check,
+            "matched": len(random_keys) - len(unmatched), "unmatched": unmatched}
 
 
 # ══════════════════════════════════════════════════════════════
@@ -2778,6 +2774,15 @@ class OrderTab(ttk.Frame):
                     return
                 df_cleaned = gift["df"]
                 self.log(f"🎁 랜덤 사은품 추가: 주문 {gift['orders']:,}건에 {gift['added']:,}개")
+                if gift["unmatched"]:
+                    more = f" 외 {len(gift['unmatched']) - 10}건" if len(gift["unmatched"]) > 10 else ""
+                    self.log(f"    원본에 없어 넘긴 사은품 주문 {len(gift['unmatched']):,}건: "
+                             f"{', '.join(gift['unmatched'][:10])}{more}")
+                if not gift["matched"]:
+                    self.after(0, lambda: messagebox.showwarning(
+                        "랜덤 사은품 확인",
+                        "사은품 파일의 주문이 원본에 하나도 없어 사은품을 붙이지 않고 저장합니다.\n"
+                        "같은 날짜·같은 브랜드의 파일인지 확인해주세요."))
                 if gift["skipped"]:
                     self.log("    랜덤이 아니라서 붙이지 않은 사은품·상품 (OMS에서 붙이는지 확인):")
                     for (code, name), n in gift["skipped"].items():
