@@ -34,11 +34,13 @@ def state_of(block, warn) -> str:
 
 
 class App:
-    def __init__(self, root):
-        self.root = root
-        root.title("송장 시스템 — 파일·검사")
-        root.geometry("1280x800")
-        root.minsize(1080, 640)
+    def __init__(self, root, host=None, on_save=None):
+        """host가 있으면 그 틀 안에 그린다(ship_main). on_save(송장들, 판매처→동)가 있으면 저장 단추를 보인다."""
+        self.root, self.host, self.on_save = root, host or root, on_save
+        if host is None:
+            root.title("송장 시스템 — 파일·검사")
+            root.geometry("1280x800")
+            root.minsize(1080, 640)
         self.result: Result | None = None
         self.loaded: Loaded | None = None
         self.dongs: dict[str, str] | None = None    # 판매처 → 동. DB에 연결하지 못하면 None
@@ -61,26 +63,28 @@ class App:
         s.configure("Ship.TNotebook.Tab", font=(FONT, 10), padding=(12, 6))
 
     def _build(self):
-        top = ttk.Frame(self.root, padding=(16, 12, 16, 4))
+        top = ttk.Frame(self.host, padding=(16, 12, 16, 4))
         top.pack(fill="x")
         self.btn = ttk.Button(top, text="파일 고르기", style="Ship.TButton", command=self.choose)
         self.btn.pack(side="left")
         self.up_btn = ttk.Button(top, text="업로드 파일 만들기", style="Ship.TButton", command=self.upload)
         self.up_btn.pack(side="left", padx=(8, 0))
+        if self.on_save:
+            ttk.Button(top, text="출력용으로 저장", style="Ship.TButton", command=self.save).pack(side="left", padx=(8, 0))
         self.status = tk.StringVar(value="KSE 주문 파일(53열)과 이지어드민 원본을 한 번에 골라 주세요. 여러 개도 됩니다.")
         self.status_label = ttk.Label(top, textvariable=self.status, font=(FONT, 10), wraplength=860)
         self.status_label.pack(side="left", padx=12)
         self.summary = tk.StringVar()
-        self.summary_label = ttk.Label(self.root, textvariable=self.summary, font=(FONT, 13, "bold"), padding=(16, 4))
+        self.summary_label = ttk.Label(self.host, textvariable=self.summary, font=(FONT, 13, "bold"), padding=(16, 4))
         self.summary_label.pack(fill="x")
-        self.ask = ttk.Frame(self.root, padding=(16, 2))              # 판매처를 정하지 못했을 때만 보인다
+        self.ask = ttk.Frame(self.host, padding=(16, 2))              # 판매처를 정하지 못했을 때만 보인다
         self.ask_text = tk.StringVar()
         ttk.Label(self.ask, textvariable=self.ask_text, font=(FONT, 10), foreground=COLORS[WARN]).pack(side="left")
         self.pick = ttk.Combobox(self.ask, state="readonly", width=24, font=(FONT, 10))
         self.pick.pack(side="left", padx=8)
         ttk.Button(self.ask, text="이 판매처로 정하기", command=self.choose_channel).pack(side="left")
 
-        body = ttk.Frame(self.root, padding=(16, 4, 16, 12))
+        body = ttk.Frame(self.host, padding=(16, 4, 16, 12))
         body.pack(fill="both", expand=True)
         right = ttk.Frame(body, width=PREVIEW[0])
         right.pack(side="right", fill="y", padx=(16, 0))
@@ -251,6 +255,20 @@ class App:
                 self._say(f"정한 판매처를 저장하지 못했습니다 ({type(e).__name__}).", error=True)
                 return
             self.analyze()
+
+    # ── 출력용 저장 ──
+    def save(self):
+        if not self.result:
+            self._say("먼저 파일을 골라 주세요.", error=True)
+        elif self.dongs is None:
+            self._say("DB에 연결하지 못해 동을 모르는 상태입니다. 파일을 다시 골라 주세요.", error=True)
+        elif self.unknown:
+            self._say("판매처를 정하지 못한 송장이 있습니다. 위에서 판매처를 먼저 정해 주세요.", error=True)
+        else:
+            good = [w for w, block, _ in self.result.rows if not block]
+            left = len(self.result.rows) - len(good)
+            self._say(f"송장 {len(good):,}건을 저장합니다." + (f" 막음 {left:,}건은 저장하지 않습니다." if left else ""), error=bool(left))
+            self.on_save(good, self.dongs)
 
     # ── 이지어드민 업로드 파일 ──
     def upload(self):

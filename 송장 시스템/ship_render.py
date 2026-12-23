@@ -220,12 +220,12 @@ def header_room(data: LabelData, dpi: int, fmt: LabelFormat, dots: int | None = 
 
 
 def footer_texts(data: LabelData, page: Page) -> tuple[str, str, str]:
-    """(종류·총수량, 장수, 날짜·출력 번호). 장수는 여러 장일 때만, 출력 번호는 이어 뽑기용."""
+    """(종류·총수량, 장수, 날짜·출력 번호). 장수는 여러 장일 때만, 출력 번호는 이어 뽑기용(한 건씩 뽑으면 0이라 안 찍음)."""
     pages = ""
     if page.count > 1:
         pages = f"{page.index}/{page.count}장" + (" · 다음 장 있음" if page.index < page.count else "")
     return (f"{len(data.items)}종·총 {sum(i.qty for i in data.items)}개", pages,
-            f"{data.date} · 출력 No.{data.seq}")
+            f"{data.date} · 출력 No.{data.seq}" if data.seq else data.date)
 
 
 def _put(draw: ImageDraw.ImageDraw, box: tuple[int, int, int, int], text: str, px: int,
@@ -339,6 +339,21 @@ def _draw_page(data: LabelData, page: Page, dpi: int, fmt: LabelFormat, dots: in
 def render(data: LabelData, dpi: int, fmt: LabelFormat = FORMATS["90x60"],
            dots: int | None = None) -> list[Image.Image]:
     return [_draw_page(data, page, dpi, fmt, dots) for page in paginate(data, dpi, fmt)]
+
+
+def render_separator(dong: str, brand: str, count: str, dpi: int, fmt: LabelFormat = FORMATS["90x60"]) -> Image.Image:
+    """동·브랜드가 바뀔 때 넣는 구분지. 송장으로 스캔되지 않도록 바코드를 넣지 않는다."""
+    lay = _layout(dpi, fmt)
+    w, h = lay.width, mm_px(fmt.cell_mm[1], dpi)
+    img = Image.new("1", (w, h), 1)
+    draw = ImageDraw.Draw(img)
+    m, third = lay.margin, h // 3
+    draw.rectangle((m, m, w - m - 1, m + third), fill=0)
+    big = mm_px(10 * fmt.scale, dpi)
+    _put(draw, (2 * m, m, w - 2 * m, m + third), dong, big, bold=True, align="center", fill=1)
+    _put(draw, (2 * m, m + third, w - 2 * m, h - third), brand, mm_px(7 * fmt.scale, dpi), bold=True, align="center")
+    _put(draw, (2 * m, h - third, w - 2 * m, h - m), count, mm_px(6 * fmt.scale, dpi), align="center")
+    return img
 
 
 def compose(cells: Iterable[Image.Image], dpi: int, fmt: LabelFormat) -> Iterator[Image.Image]:

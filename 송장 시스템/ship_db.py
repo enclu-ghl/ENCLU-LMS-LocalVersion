@@ -28,6 +28,19 @@ def database_url() -> str:
     return next((v for f in ENV_FILES if (v := dotenv_values(f).get(ENV_NAME))), "")
 
 
+def connect():
+    """출력 기록용 연결(읽기·쓰기). 연결하지 못하면 DbError."""
+    url = database_url()
+    if not url:
+        raise DbError("DB 연결 정보가 없습니다.")
+    import psycopg2
+    try:
+        return psycopg2.connect(url, connect_timeout=5, application_name="enclu-ship",
+                                options="-c statement_timeout=60000", keepalives_idle=30)
+    except psycopg2.Error as e:
+        raise DbError(f"DB에 연결하지 못했습니다 ({type(e).__name__}).") from None
+
+
 @dataclass(frozen=True)
 class Maps:
     dongs: dict[str, str]            # 판매처 → 동

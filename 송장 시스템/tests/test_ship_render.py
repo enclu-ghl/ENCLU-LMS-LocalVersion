@@ -5,7 +5,7 @@ from importlib.util import find_spec
 from PIL import ImageChops, ImageOps
 
 from ship_model import LabelData, LabelItem, fake_label
-from ship_render import (FORMATS, compose, fit_cart, fit_name, footer_texts, header_room, header_texts,
+from ship_render import (FORMATS, compose, fit_cart, render_separator, fit_name, footer_texts, header_room, header_texts,
                          name_font, paginate, render, small_font)
 
 HAS_ZBAR = find_spec("pyzbar") is not None
@@ -195,6 +195,16 @@ class RenderTest(unittest.TestCase):
                 for text in header_texts(d)[1:3]:
                     with self.subTest(key=key, dpi=dpi, text=text):
                         self.assertLessEqual(font.getlength(text), room)
+
+    def test_separator(self):
+        for fmt in (FORMATS[k] for k in ("90x60", "100x80", "100x150")):
+            img = render_separator("A동", "아주 긴 판매처 이름을 가진 샘플 브랜드 이름", "1,234건", 203, fmt)
+            self.assertEqual(img.size, render(fake_label(1), 203, fmt)[0].size)
+            self.assertEqual(img.getpixel((0, 0)), 255 if img.getpixel((0, 0)) > 1 else 1)          # 가장자리는 흰색
+
+    def test_single_print_has_no_number(self):
+        d = replace(fake_label(1), seq=0)
+        self.assertEqual(footer_texts(d, paginate(d, 203)[0])[2], d.date)
 
     def test_long_cart_no_keeps_readable_size(self):   # 26자 장바구니번호는 앞말을 빼고 크게 찍는다
         no = "000000-00000000-0000000000"

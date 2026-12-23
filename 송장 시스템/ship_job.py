@@ -1,0 +1,151 @@
+"""묶음 출력·이어 뽑기·한 건 출력 진행 (AX-20261029-01 3단계).
+
+순서는 항상 '기록 넣기(커밋) → 프린터로 보내기 → 보냄 표시'다. 도중에 꺼지면 '보내는 중'으로 남아 확인할 수 있다.
+"""
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass, field
+from datetime import date
+from typing import Callable, Iterable, Iterator
+
+import psycopg2
+from PIL import Image
+
+import ship_store as store
+from ship_check import to_label
+from ship_render import FORMATS, render, render_separator
+from ship_store import StoreError
+
+BATCH = 200
+PAPERS = ("90x60", "100x80", "100x150")          # A4 용지는 줄 높이 실측과 시험 출력 뒤에 연다
+DB_LOST = "DB 연결이 끊겨 멈췄습니다. 마지막으로 제대로 나온 No.를 확인하고 이어 뽑아 주세요."
+
+Send = Callable[[Iterable[Image.Image], str], int]          # (그림들, 문서 이름) → 보낸 장수
+
+
+class Control:
+    """화면에서 누르는 일시정지·중지. 200장 단위 사이에서 듣는다."""
+
+    def __init__(self):
+        self.stopped = threading.Event()
+        self.go = threading.Event()
+        self.go.set()
+
+    def stop(self):
+        self.stopped.set()
+        self.go.set()
+
+    def keep_going(self) -> bool:
+        self.go.wait()
+        return not self.stopped.is_set()
+
+
+@dataclass
+class RunResult:
+    sent: int = 0                      # 송장 수
+    sheets: int = 0                    # 구분지까지 종이 수
+    skipped: list[tuple[str, str]] = field(default_factory=list)      # 보내지 않은 (송장번호, 이유)
+    finished: bool = False
+
+
+def _label_pages(s: store.Saved, item_sort: str, dpi: int, paper: str, today: str, seq: int, count: int = 0) -> list[Image.Image]:
+    return render(to_label(s.waybill, today, seq, sort=item_sort, dongs={s.waybill.brand: s.dong}, reprint_count=count),
+                  dpi, FORMATS[paper])
+
+
+def run_job(conn, job_id: int, actor: str, dpi: int, send: Send, control: Control | None = None,
+            progress: Callable[[int, int], None] = lambda done, total: None, after: int = 0,
+            allow: Iterable[str] = (store.READY, store.WAITING), check: Callable[[object], None] = lambda conn: None,
+            today: str | None = None) -> RunResult:
+    """after번까지는 제대로 나온 것으로 보고 그다음부터 뽑는다. 전에 시작한 묶음이면 이어 뽑기다.
+
+    뽑는 동안에도 취소·수정될 수 있으므로 200장마다 로그인(check)·이지어드민 상태·송장 내용을 다시 읽는다.
+    상태가 allow에 없는 송장은 보내지 않고 이유를 남긴다.
+    """
+    control, today, result = control or Control(), today or f"{date.today():%Y-%m-%d}", RunResult()
+    allow = set(allow)
+    try:
+        if not store.lock_job(conn, job_id):
+            raise StoreError("이 묶음은 다른 곳에서 뽑는 중입니다.")
+        try:
+            with conn, conn.cursor() as cur:
+                job = store.get_job(cur, job_id)
+                saved = store.load_saved(cur, job.plan)
+                cur.execute("SELECT EXISTS (SELECT 1 FROM ship_print_log WHERE job_id = %s)", (job_id,))
+                resume = cur.fetchone()[0]
+            if job.kind != "batch" or job.paper not in PAPERS:
+                raise StoreError("이 묶음은 이 화면에서 뽑을 수 없습니다.")
+            if not 0 <= after <= len(job.plan):
+                raise StoreError(f"번호는 0~{len(job.plan)} 사이여야 합니다.")
+            store.set_job_status(conn, job_id, "running")
+            state = {"prev": saved[job.plan[after - 1]].group if after else None}
+
+            def pages(got: dict[int, tuple[int, str]]) -> Iterator[Image.Image]:
+                for seq in sorted(got):
+                    s = saved[got[seq][1]]
+                    if s.group != state["prev"]:
+                        state["prev"] = s.group
+                        yield render_separator(s.dong or "동 미등록", s.waybill.brand, f"{sum(saved[no].group == s.group for no in job.plan):,}건", dpi, FORMATS[job.paper])
+                    yield from _label_pages(s, job.item_sort, dpi, job.paper, today, seq)
+
+            progress(after, len(job.plan))
+            for start in range(after, len(job.plan), BATCH):
+                if not control.keep_going():
+                    break
+                part = [(n + 1, job.plan[n]) for n in range(start, min(start + BATCH, len(job.plan)))]
+                check(conn)
+                states = store.current_states(conn, [no for _, no in part])
+                good = [(seq, no) for seq, no in part if states[no][0] in allow]
+                result.skipped += [(no, states[no][1]) for _, no in part if states[no][0] not in allow]
+                got = store.claim(conn, job_id, good, actor, [no for _, no in good if states[no][0] == store.WAITING], resume)
+                result.skipped += [(no, "이미 다른 곳에서 뽑았거나 제외됨") for seq, no in good if seq not in got]
+                if got:
+                    with conn, conn.cursor() as cur:          # 기록을 넣은 뒤에는 내용이 몰래 바뀌지 않으므로 이때 읽는다
+                        saved.update(store.load_saved(cur, [no for _, no in got.values()]))
+                    result.sheets += send(pages(got), f"송장 {job_id}-{start + 1}")
+                    store.mark_sent(conn, [log_id for log_id, _ in got.values()])
+                    result.sent += len(got)
+                progress(part[-1][0], len(job.plan))
+            else:
+                result.finished = True
+            store.set_job_status(conn, job_id, "done" if result.finished else "stopped")
+        except BaseException:
+            try:
+                store.set_job_status(conn, job_id, "stopped")
+            except psycopg2.Error:
+                pass                                          # 'running'으로 남아도 목록에서 끊긴 묶음으로 보인다
+            raise
+        finally:
+            try:
+                store.unlock_job(conn, job_id)
+            except psycopg2.Error:
+                pass                                          # 연결이 끊기면 잠금은 저절로 풀린다
+    except psycopg2.Error as e:
+        raise StoreError(DB_LOST) from e
+    return result
+
+
+def print_one(conn, tracking: str, reason: str | None, printer: str, paper: str, item_sort: str, pc: str, actor: str,
+              dpi: int, send: Send, unconfirmed: bool = False, today: str | None = None) -> int:
+    """한 건을 처음 출력하거나 재출력하고 보낸 장수를 돌려준다. 여러 장이면 전부 뽑는다."""
+    if paper not in PAPERS:
+        raise StoreError("이 용지로는 아직 뽑을 수 없습니다.")
+    try:
+        job_id, log_id, count = store.claim_one(conn, tracking, reason, printer, paper, item_sort, pc, actor, unconfirmed)
+        try:
+            with conn, conn.cursor() as cur:
+                s = store.load_saved(cur, [tracking])[tracking]
+            sheets = send(_label_pages(s, item_sort, dpi, paper, today or f"{date.today():%Y-%m-%d}", 0, count),
+                          f"송장 {job_id}")
+            store.mark_sent(conn, [log_id])
+            store.set_job_status(conn, job_id, "done")
+            return sheets
+        except BaseException:
+            try:
+                store.set_job_status(conn, job_id, "stopped")
+            except psycopg2.Error:
+                pass
+            raise
+    except psycopg2.Error as e:
+        raise StoreError("DB 연결이 끊겨 멈췄습니다. 라벨이 나왔는지 확인해 주세요.") from e
