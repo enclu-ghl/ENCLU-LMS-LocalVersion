@@ -3,6 +3,7 @@ import sys
 import textwrap
 import time
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -261,6 +262,27 @@ class JobTest(StoreCase):
         one("송장 파손")
         self.assertEqual([p[3] for p in self.paper], [0, 1, 2])
         self.assertEqual([h.status for h in self.cur(store.history, no(1))], ["sent", "sent", "sending", "sent"])
+
+
+class PartTest(StoreCase):
+    def test_separators(self):
+        a, b = datetime(2026, 12, 23, 9, 14), datetime(2026, 12, 23, 9, 41)
+        bills = [bill(n) for n in range(1, 5)]
+        for w, at in zip(bills, (a, b, a, b)):
+            w.registered = at
+        bills[1].batch = bills[3].batch = "싱글"
+        self.save(*bills)
+        for n in range(1, 5):
+            self.wms(n)
+
+        def titles(*order):
+            self.run_sql("DELETE FROM ship_print_log; DELETE FROM ship_print_job")
+            seen = []
+            with mock.patch("ship_job.render_separator", lambda dong, brand, text, *a: seen.append(text)):
+                run_job(self.conn, self.job(*order), "시험", 203, lambda pages, name: len(list(pages)))
+            return seen
+        self.assertEqual(titles(1, 3, 2, 4), ["12-23 09:14 · 2건", "12-23 09:41 싱글 · 2건"])      # 묶음별로 이어서
+        self.assertEqual(titles(1, 2, 3, 4), ["4건"])                                             # 섞어서
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -5,6 +6,7 @@ from pathlib import Path
 from ship_check import channel_key, check, fill_locations, gift_summary, resolve_channels, to_label
 from ship_files import FileError, load, split_pack, tidy
 from ship_render import render
+from tests import fake_files as F
 from tests.fake_files import (KSE_HEADER, ORDER_HEADER, FAKE_PERSON, kse_row, order_row, save_html_xls,
                               save_xlsx)
 
@@ -215,6 +217,27 @@ class CheckTest(FileCase):
         self.assertEqual((d.order_no, d.order_count, d.cart_no, d.service, d.brand, d.market, d.seq),
                          ("0000000001", 2, "000000001", "KSE Light", "샘플브랜드", "샘플마켓", 7))
         self.assertEqual(len(render(d, 203)), 1)
+
+
+class BatchTest(unittest.TestCase):
+    def test_time_and_split_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            header = [*F.KSE_HEADER, "배송접수일"]
+            rows = [[*F.kse_row(n, f"K{n:013d}", f"{o:010d}", f"{o:09d}"), at] for n, o, at in
+                    ((1, 1, "26-12-23 09:14"), (2, 2, "26-12-23 09:41"), (3, 3, "이상한 값"), (4, 4, ""))]
+            rows.append([*F.kse_row(5, f"K{4:013d}", f"{5:010d}", f"{5:09d}"), "2026-12-23 09:50"])       # 4번 송장은 주문 두 개
+            rows.append([*F.kse_row(6, f"K{6:013d}", f"{6:010d}", f"{1:09d}", alias="다른브랜드"), "26-12-23 09:47"])     # 장바구니번호만 1번과 같은 다른 판매처
+            kse = F.save_xlsx(os.path.join(d, "k.xlsx"), header, rows)
+            raw = F.save_xlsx(os.path.join(d, "원본.xlsx"), F.ORDER_HEADER, [F.order_row(f"{n:010d}", f"{n:09d}") for n in range(1, 6)])
+            single = F.save_xlsx(os.path.join(d, "20261223_가_싱글.xlsx"), F.ORDER_HEADER, [F.order_row(f"{n:010d}", f"{n:09d}") for n in (1, 4)])
+            bulk = F.save_xlsx(os.path.join(d, "20261223_가_일괄 (1).xlsx"), F.ORDER_HEADER, [F.order_row(f"{n:010d}", f"{n:09d}") for n in (2, 5)])
+            got = load([kse]).waybills
+            at = [w.registered and w.registered.strftime("%m-%d %H:%M") for w in got]
+            self.assertEqual((at, {w.batch for w in got}), (["12-23 09:14", "12-23 09:41", None, "12-23 09:50", "12-23 09:47"], {""}))
+            for files in ((kse, raw, single, bulk), (bulk, single, raw, kse)):
+                r = load(files)
+                self.assertEqual([w.batch for w in r.waybills], ["싱글", "일괄", "", "", ""])       # 두 파일에 걸친 송장은 비워 둔다
+                self.assertEqual(len(r.orders), 5)
 
 
 if __name__ == "__main__":

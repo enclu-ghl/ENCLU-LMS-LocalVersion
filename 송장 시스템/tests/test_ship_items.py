@@ -77,5 +77,15 @@ class SortTest(unittest.TestCase):
                 self.assertEqual(len(got), len(totals))
 
 
+class RankTest(unittest.TestCase):
+    def test_two_ranks(self):
+        rows = [LabelItem("A-1", "나", 1, True, "1"), LabelItem("A-2", "가", 3, False, "2"), LabelItem("A-3", "다", 5, False, "3"), LabelItem("A-0", "라", 9, True, "4")]
+        for sort, want in (("main_first", "2341"), ("main_first+qty", "3241"), ("qty+name", "4321"), ("original+qty", "1234"), ("main_first+original", "2314")):
+            self.assertEqual("".join(i.option_code for i in prepare_items(rows, sort)), want, sort)
+        for bad in ("", "qty+", "qty+모름"):
+            with self.assertRaises(ValueError):
+                prepare_items(rows, bad)
+
+
 if __name__ == "__main__":
     unittest.main()

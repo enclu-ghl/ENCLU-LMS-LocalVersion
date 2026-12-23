@@ -61,3 +61,4 @@ _local_db/*.tmp
 # 송장 시스템: PC마다 정한 판매처(점포 번호 포함)
 ship_channels.json
 ship_printers.json
+ship_order.json

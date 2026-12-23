@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Iterable
 
 from ship_model import LabelItem, item_mark
@@ -14,6 +15,9 @@ from ship_model import LabelItem, item_mark
 PACK = "상품명(Pick&Packing)"
 KSE_NEED = ("마켓", "접수번호", "주문번호", "장바구니번호", "배송타입", "API별칭", "옵션코드", PACK, "RegionName", "item type")
 KSE_FLAGS = ("통관이슈-확인필요", "통관이슈-수정검토필요", "CS")
+KSE_TIME = "배송접수일"                                 # KSE에 등록한 시간(분까지). 함께 올린 송장은 값이 같다
+BATCHES = ("합포", "일괄", "싱글", "단품")             # 파일 찢기가 파일 이름 끝에 붙이는 말
+_BATCH_FILE = re.compile(rf"_({'|'.join(BATCHES)})(?:\s*\(\d+\))?\.[A-Za-z]+$")
 CART_NAMES = ("장바구니번호", "주문상세번호")           # 이지어드민 다운로드 양식에 따라 이름이 다르다
 
 
@@ -28,6 +32,7 @@ class Order:
     mgmt_no: str
     carrier: str
     file: str
+    batch: str = ""                                   # 찢은 파일이면 합포·일괄·싱글·단품
 
 
 @dataclass
@@ -43,6 +48,8 @@ class Waybill:
     items: list[LabelItem] = field(default_factory=list)
     bad_rows: int = 0                                 # 상품을 확실히 나누지 못한 행 수
     flags: tuple[str, ...] = ()
+    registered: datetime | None = None                # KSE 등록 시간
+    batch: str = ""                                   # 등록 묶음 이름
 
     @property
     def is_combined(self) -> bool:
@@ -119,8 +126,8 @@ def _read(path: str) -> tuple[str, list[dict[str, str]]]:
     if "접수번호" in header and "도착지송장번호" in header and PACK not in header:
         kind, names, lack = "KSE 목록", ("접수번호",), []
     elif "접수번호" in header and PACK in header:
-        kind, names, lack = "KSE", (rows[0][0], *KSE_NEED, *KSE_FLAGS), [n for n in KSE_NEED if n not in header]
-    elif {"주문번호", "관리번호"} <= header and header & set(CART_NAMES):
+        kind, names, lack = "KSE", (rows[0][0], *KSE_NEED, *KSE_FLAGS, KSE_TIME), [n for n in KSE_NEED if n not in header]
+    elif "주문번호" in header and ("관리번호" in header or _BATCH_FILE.search(path)) and header & set(CART_NAMES):
         kind, names, lack = "이지어드민", ("주문번호", *CART_NAMES, "관리번호", "택배사"), []
     else:
         raise FileError("모르는 양식입니다. KSE 주문 파일이나 이지어드민 원본인지 확인해 주세요.")
@@ -183,6 +190,29 @@ def _codes(text: str) -> list[str]:
     return [re.sub(r"\*[0-9]+$", "", c.strip()) for c in text.split(",")]
 
 
+def _time(text: str) -> datetime | None:
+    for form in ("%y-%m-%d %H:%M", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(text[:16].strip(), form)
+        except ValueError:
+            pass
+    return None
+
+
+def _name_batches(waybills: list[Waybill], orders: Iterable[Order]) -> None:
+    """찢은 파일을 함께 넣었으면 그 이름을 붙인다. 두 파일에 걸친 송장은 비워 둔다.
+
+    장바구니번호는 여러 판매처가 같이 쓰므로(한 번에 결제한 손님) 주문번호로만 맞춘다.
+    """
+    names: dict[str, set[str]] = {}
+    for o in orders:
+        if o.batch:
+            names.setdefault(o.order_no, set()).add(o.batch)
+    for w in waybills:
+        found = set().union(*(names.get(n, ()) for n in w.orders))
+        w.batch = found.pop() if len(found) == 1 else ""
+
+
 def _group(records: list[dict[str, str]]) -> list[Waybill]:
     found: dict[str, Waybill] = {}
 
@@ -197,6 +227,9 @@ def _group(records: list[dict[str, str]]) -> list[Waybill]:
         w.brands = add(w.brands, r["API별칭"])
         if not gift and not w.market:
             w.market = r["마켓"]
+        at = _time(r.get(KSE_TIME, ""))
+        if at and (w.registered is None or at < w.registered):
+            w.registered = at
         for name in KSE_FLAGS:
             if r.get(name):
                 w.flags = add(w.flags, name)
@@ -229,10 +262,14 @@ def load(paths: Iterable[str]) -> Loaded:
                 rows[next(iter(r.values())) or f"{name}#{n}"] = r
             elif r["주문번호"]:
                 cart = next(r[c] for c in CART_NAMES if c in r)
-                orders[r["주문번호"], cart] = Order(r["주문번호"], cart, r["관리번호"], r.get("택배사", ""), name)
+                batch = _BATCH_FILE.search(name)
+                if batch or (r["주문번호"], cart) not in orders:       # 원본과 찢은 파일을 같이 넣으면 찢은 파일 쪽을 남긴다
+                    orders[r["주문번호"], cart] = Order(r["주문번호"], cart, r.get("관리번호", ""), r.get("택배사", ""), name, batch[1] if batch else "")
     if not rows:
         raise FileError("KSE 주문 파일(53열)을 함께 골라 주세요.")
-    return Loaded(_group(list(rows.values())), list(orders.values()), files, uploads)
+    waybills = _group(list(rows.values()))
+    _name_batches(waybills, orders.values())
+    return Loaded(waybills, list(orders.values()), files, uploads)
 
 
 def marked(item: LabelItem) -> bool:

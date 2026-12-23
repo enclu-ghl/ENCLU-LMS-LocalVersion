@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import threading
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Callable, Iterable, Iterator
@@ -90,14 +91,19 @@ def run_job(conn, job_id: int, actor: str, dpi: int, send: Send, control: Contro
             if not 0 <= after <= len(job.plan):
                 raise StoreError(f"번호는 0~{len(job.plan)} 사이여야 합니다.")
             store.set_job_status(conn, job_id, "running")
-            state = {"prev": saved[job.plan[after - 1]].group if after else None}
+            parts = [saved[no].part for no in job.plan]
+            # 등록 묶음끼리 이어서 나오면 묶음마다, 섞여서 나오면 동·판매처가 바뀔 때만 구분지를 넣는다
+            by_part = 1 + sum(a != b for a, b in zip(parts, parts[1:])) == len(set(parts))
+            place = {no: p if by_part else p[:2] for no, p in zip(job.plan, parts)}
+            counts, state = Counter(place.values()), {"prev": place[job.plan[after - 1]] if after else None}
 
             def pages(got: dict[int, tuple[int, str]]) -> Iterator[Image.Image]:
                 for seq in sorted(got):
-                    s = saved[got[seq][1]]
-                    if s.group != state["prev"]:
-                        state["prev"] = s.group
-                        yield render_separator(s.dong or "동 미등록", s.waybill.brand, f"{sum(saved[no].group == s.group for no in job.plan):,}건", dpi, FORMATS[job.paper])
+                    s, here = saved[got[seq][1]], place[got[seq][1]]
+                    if here != state["prev"]:
+                        state["prev"] = here
+                        name = " ".join(x for x in (s.when, s.waybill.batch) if x) if by_part else ""
+                        yield render_separator(s.dong or "동 미등록", s.waybill.brand, (f"{name} · " if name else "") + f"{counts[here]:,}건", dpi, FORMATS[job.paper])
                     yield from _label_pages(s, job.item_sort, dpi, job.paper, today, seq, 0, boxes)
 
             progress(after, len(job.plan))

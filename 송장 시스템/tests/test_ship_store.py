@@ -1,5 +1,6 @@
 import threading
 import unittest
+from datetime import datetime
 
 import ship_schema
 import ship_store as store
@@ -96,6 +97,43 @@ class SaveTest(StoreCase):
     def test_sort(self):
         self.save(bill(1, "나"), bill(2, loc="A-10"), bill(3, loc="A-2"), bill(4, orders=("1", "2"), loc="A-1"))
         self.assertEqual([s.waybill.tracking_no for s in store.sort_for_print(self.cur(store.unprinted))], [no(3), no(2), no(4), no(1)])
+
+    def test_batch_kept_and_filled(self):
+        at = datetime(2026, 12, 23, 9, 14)
+        self.run_sql("ALTER TABLE ship_waybill DROP COLUMN registered_at, DROP COLUMN batch")
+        ship_schema.add_batch(self.conn)                         # 예전 표에 칸을 더한 경우
+        ship_schema.add_batch(self.conn)
+        self.save(bill(1), bill(2))
+
+        def now():
+            return self.query("SELECT tracking_no, registered_at, batch FROM ship_waybill ORDER BY 1")
+        self.assertEqual(now(), [(no(1), None, ""), (no(2), None, "")])
+        again = [bill(1), bill(2)]
+        again[0].registered, again[1].batch = at, "일괄"
+        self.assertEqual(self.save(*again).same, 2)
+        self.assertEqual(now(), [(no(1), at, ""), (no(2), None, "일괄")])
+        self.assertEqual(store.set_batch(self.conn, [no(1)], "싱글", "시험"), 1)
+        self.assertEqual(self.save(bill(1), bill(2)).same, 2)      # 시간·이름이 없는 파일을 다시 넣어도 지워지지 않는다
+        self.assertEqual(now(), [(no(1), at, "싱글"), (no(2), None, "일괄")])
+        with self.assertRaises(StoreError):
+            store.set_batch(self.conn, [no(1)], "모름", "시험")
+        s = self.cur(store.load_saved, [no(1)])[no(1)]
+        self.assertEqual((s.when, s.part), ("12-23 09:14", (s.dong, "가", at, "싱글")))
+
+    def test_sort_ranks(self):
+        def line(loc, qty, code, gift=False):
+            return LabelItem(loc, code, qty, gift, code)
+        self.save(bill(1, items=[line("A-1", 1, "가"), line("S", 5, "샘플", True)]), bill(2, items=[line("A-10", 3, "나")]),
+                  bill(3, items=[line("A-9", 1, "나"), line("A-9", 1, "다")]),
+                  bill(4, orders=("1", "2"), items=[line("A-5", 1, "가"), line("A-6", 1, "라")]), bill(5, "나", items=[line("A-0", 9, "가")]))
+        rows = self.cur(store.unprinted)
+        for order, want in ((["combined", "location"], [4, 1, 3, 2]), (["multi", "location"], [4, 3, 2, 1]), (["single", "multi", "location"], [3, 2, 1, 4]),
+                            (["one"], [1, 4, 3, 2]), (["qty"], [2, 4, 3, 1]), (["product"], [1, 4, 2, 3]), ([], [1, 4, 3, 2])):
+            self.assertEqual([s.waybill.tracking_no for s in store.sort_for_print(rows, order)], [no(n) for n in (*want, 5)], order)   # 판매처는 섞지 않는다
+        for key in store.ORDERS:
+            self.assertEqual(len(store.sort_for_print(rows, [key, "location"])), 5)
+        with self.assertRaises(KeyError):
+            store.sort_for_print(rows, ["모름"])
 
 
 class StateTest(StoreCase):

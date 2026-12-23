@@ -32,6 +32,8 @@ def service_of(s: Saved) -> str:
 CHOICES = {
     "동": lambda s: s.dong or "미등록",
     "판매처": lambda s: s.waybill.brand,
+    "등록 시간": lambda s: s.when or "시간 없음",
+    "묶음": lambda s: s.waybill.batch or "이름 없음",
     "마켓": lambda s: s.waybill.market,
     "구분": lambda s: "합포" if s.waybill.is_combined else "단품",
     "배송·지역": service_of,

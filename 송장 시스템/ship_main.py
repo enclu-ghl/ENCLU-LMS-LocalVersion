@@ -22,7 +22,7 @@ import ship_store as store
 from ship_app import COLORS, FONT, OK, WARN, App, BLOCK
 from ship_box_ui import BoxPage
 from ship_db import DbError, connect
-from ship_files import Waybill
+from ship_files import BATCHES, Waybill
 from ship_filter import ALL, CHOICES, TEXTS, Filter
 from ship_items import DEFAULT_SORT, SORTS, natural_key
 from ship_job import PAPERS, Control, print_many, print_one, run_job
@@ -48,7 +48,32 @@ PAGES = (                       # 메뉴 이름, 한 줄 설명. 순서가 화�
     ("박스", "라벨에 찍히는 박스를 정하고 고칩니다."),
 )
 MENU = (("매일 하는 일", (0, 1, 3)), ("문제가 생겼을 때", (2, 4)), ("관리", (6, 5)))
+ORDER_ROWS = 300
 SHOW_ERRORS = (StoreError, DbError, ship_print.PrintError, ship_auth.LoginError)
+
+
+ORDER_FILE = PAPER_FILE.with_name("ship_order.json")                         # 마지막에 쓴 순서. PC마다 따로
+NONE = "없음"
+
+
+def load_order() -> dict[str, list[str]]:
+    """{"order": 송장 순서, "items": 라벨 안 상품 순서}. 모르는 값이 있으면 기본 순서로."""
+    found = {"order": list(store.DEFAULT_ORDER), "items": [DEFAULT_SORT]}
+    try:
+        data = json.loads(ORDER_FILE.read_text(encoding="utf-8"))
+        for name, known, most in (("order", store.ORDERS, 3), ("items", SORTS, 2)):
+            if 0 < len(data[name]) <= most and all(k in known for k in data[name]):
+                found[name] = list(data[name])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return found
+
+
+def save_order(order: list[str], items: list[str]) -> None:
+    try:
+        ORDER_FILE.write_text(json.dumps({"order": order, "items": items}), encoding="utf-8")
+    except OSError:
+        pass                                                  # 다음에 다시 고르면 된다
 
 
 def load_papers() -> dict[str, str]:
@@ -338,11 +363,11 @@ class Main:
         return frame, tree
 
     def _options(self, parent, printers):
-        """프린터·용지·정렬 고르기. (프린터, 용지, 정렬) 변수를 돌려준다."""
+        """프린터·용지 고르기. (프린터, 용지) 변수를 돌려준다."""
         saved = load_papers()
         first = next((p for p in printers if p in saved), "")      # 이 PC에서 용지를 확인한 적 있는 프린터를 미리 골라 둔다
-        printer, paper, sort = tk.StringVar(value=first), tk.StringVar(value=saved.get(first, PAPERS[0])), tk.StringVar(value=SORTS[DEFAULT_SORT][0])
-        for title, var, values in (("프린터", printer, printers), ("용지", paper, PAPERS), ("상품 정렬", sort, [v[0] for v in SORTS.values()])):
+        printer, paper = tk.StringVar(value=first), tk.StringVar(value=saved.get(first, PAPERS[0]))
+        for title, var, values in (("프린터", printer, printers), ("용지", paper, PAPERS)):
             row = ttk.Frame(parent)
             row.pack(fill="x", pady=3)
             ttk.Label(row, text=title, font=(FONT, 11), width=8).pack(side="left")
@@ -350,7 +375,30 @@ class Main:
             box.pack(side="left", fill="x", expand=True)
             if var is printer:
                 box.bind("<<ComboboxSelected>>", lambda e: paper.set(saved.get(printer.get(), paper.get())))
-        return printer, paper, sort
+        return printer, paper
+
+    def _item_ranks(self, parent, title=""):
+        """라벨 한 장 안의 상품 순서 고르기 (1순위, 2순위)."""
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=3)
+        if title:
+            ttk.Label(row, text=title, font=(FONT, 11), width=8).pack(side="left")
+        return self._ranks(row, SORTS, load_order()["items"], 2, "left")
+
+    def _ranks(self, parent, choices, now, count, side):
+        """1순위부터 고르는 칸들. 1순위 말고는 '없음'을 고를 수 있다."""
+        names, out = [v[0] for v in choices.values()], []
+        for n in range(count):
+            row = parent
+            if side == "top":
+                row = ttk.Frame(parent)
+                row.pack(fill="x", pady=3)
+                ttk.Label(row, text=f"{n + 1}순위", font=(FONT, 11), width=8).pack(side="left")
+            var = tk.StringVar(value=choices[now[n]][0] if n < len(now) else NONE)
+            ttk.Combobox(row, textvariable=var, values=names if n == 0 else [NONE, *names], state="readonly", font=(FONT, 11), width=8, height=12).pack(
+                side="left", fill="x", expand=True, padx=(0, 4 if side == "left" and n + 1 < count else 0))
+            out.append(var)
+        return out
 
     def _build_running(self):
         """출력 진행 표시. 어느 화면에 있든 아래에 보인다."""
@@ -370,8 +418,16 @@ class Main:
         right.pack(side="right", fill="y")
         right.pack_propagate(False)
         ttk.Label(right, text="② 프린터와 용지", font=(FONT, 13, "bold")).pack(anchor="w", pady=(0, 6))
-        self.p_printer, self.p_paper, self.p_sort = self._options(right, printers)
-        ttk.Label(right, text="③ 출력", font=(FONT, 13, "bold")).pack(anchor="w", pady=(24, 6))
+        self.p_printer, self.p_paper = self._options(right, printers)
+        ttk.Label(right, text="③ 송장 나오는 순서", font=(FONT, 13, "bold")).pack(anchor="w", pady=(14, 4))
+        self.p_order = self._ranks(right, store.ORDERS, load_order()["order"], 3, "top")
+        row = ttk.Frame(right)
+        row.pack(fill="x", pady=(4, 0))
+        ttk.Label(row, text="동·판매처별로 나눈 뒤 적용", font=(FONT, 10)).pack(side="left")
+        ttk.Button(row, text="순서 미리 보기", command=self.preview_order).pack(side="right")
+        ttk.Label(right, text="라벨 한 장 안의 상품 순서", font=(FONT, 11)).pack(anchor="w", pady=(8, 0))
+        self.p_sort = self._item_ranks(right)
+        ttk.Label(right, text="④ 출력", font=(FONT, 13, "bold")).pack(anchor="w", pady=(14, 4))
         row = ttk.Frame(right)
         row.pack(fill="x", pady=(0, 6))
         ttk.Label(row, text="앞에서", font=(FONT, 11)).pack(side="left")
@@ -380,10 +436,10 @@ class Main:
         ttk.Label(row, text="건만 (비우면 전부)", font=(FONT, 11)).pack(side="left")
         self.limit.trace_add("write", lambda *a: self._count())
         self.include = tk.BooleanVar(value=False)
-        ttk.Checkbutton(right, text="이지어드민 확인 전 송장도 뽑기", variable=self.include, command=self._count, style="Ship.TCheckbutton").pack(anchor="w", pady=(0, 12))
+        ttk.Checkbutton(right, text="이지어드민 확인 전 송장도 뽑기", variable=self.include, command=self._count, style="Ship.TCheckbutton").pack(anchor="w", pady=(0, 8))
         self.p_text = tk.StringVar()
         self.p_label = ttk.Label(right, textvariable=self.p_text, font=(FONT, 13, "bold"), wraplength=340)
-        self.p_label.pack(anchor="w", pady=(0, 12))
+        self.p_label.pack(anchor="w", pady=(0, 8))
         self.print_btn = Primary(right, "출력하기", self.start_print)
         self.print_btn.pack(fill="x")
 
@@ -416,8 +472,13 @@ class Main:
         ttk.Button(self.more, text="조건 적용", style="Ship.TButton", command=self.apply_filter).grid(row=len(names) // 3, column=len(names) % 3, sticky="ew")
         self.cond_text = tk.StringVar()
         ttk.Label(left, textvariable=self.cond_text, font=(FONT, 11), foreground=COLORS[WARN]).pack(side="bottom", anchor="w", pady=(8, 0))
-        self.group_box, self.groups = self._tree(left, [("선택", 46, False), ("동", 56, False), ("판매처", 120, True), ("구분", 56, False), ("뽑을 수 있음", 100, False),
-                                                        ("확인 전", 66, False), ("확인 필요", 76, False), ("막음", 54, False)], 8, "extended", "Big.Treeview")
+        naming = ttk.Frame(left)
+        naming.pack(side="bottom", fill="x", pady=(8, 0))
+        ttk.Label(naming, text="고른 묶음에 이름 붙이기", font=(FONT, 11)).pack(side="left", padx=(0, 8))
+        for name in (*BATCHES, ""):
+            ttk.Button(naming, text=name or "지우기", width=6, command=lambda name=name: self.name_batch(name)).pack(side="left", padx=(0, 4))
+        self.group_box, self.groups = self._tree(left, [("선택", 44, False), ("동", 48, False), ("판매처", 110, True), ("등록 시간", 108, False), ("묶음", 50, False), ("구분", 50, False), ("출력 가능", 76, False),
+                                                        ("확인 전", 62, False), ("빠짐", 46, False)], 8, "extended", "Big.Treeview")
         self.group_box.pack(fill="both", expand=True)
         self.groups.bind("<<TreeviewSelect>>", lambda e: self._count())
         self.groups.bind("<Button-1>", self._toggle_group)
@@ -512,7 +573,7 @@ class Main:
 
     @staticmethod
     def _key(s: store.Saved):
-        return s.dong, s.waybill.brand, "합포" if s.waybill.is_combined else "단품"
+        return s.dong, s.waybill.brand, s.when, s.waybill.batch, "합포" if s.waybill.is_combined else "단품"
 
     def show_groups(self, got):
         self.box, self.rows, self.wms, jobs = got
@@ -555,12 +616,21 @@ class Main:
         self.cond_text.set(f"적용한 조건: {self.applied}" if self.applied and self.applied.values else "")
         self.odd_title.set(f"자동 출력에서 빠진 송장 {odd:,}건"
                            + (f" (앞 {ODD_ROWS}건만 표시)" if odd > ODD_ROWS else ""))
-        for key, c in counts.items():
-            iid = self.groups.insert("", "end", values=("☐", key[0] or "미등록", *key[1:], *(f"{c[s]:,}" for s in STATES)))
+        for key, c in sorted(counts.items(), key=lambda r: (natural_key(r[0][0]), natural_key(r[0][1]), r[0][2:])):
+            iid = self.groups.insert("", "end", values=("☐", key[0] or "미등록", *key[1:], *(f"{n:,}" for n in (c[READY], c[WAITING], c[CHECK] + c[STOP]))))
             self.group_of[iid] = (key, c)
         self._count()
         if error and not self.control:
             self._print_say(error, error=True)
+
+    def name_batch(self, name):
+        keys = {self.group_of[i][0] for i in self.groups.selection() if i in self.group_of}
+        numbers, actor = [s.waybill.tracking_no for s in self.shown if self._key(s) in keys], self.session.name
+        if not numbers:
+            self._say("이름을 붙일 묶음을 먼저 고르세요.", error=True)
+            return
+        self.task(lambda conn: store.set_batch(conn, numbers, name, actor),
+                  lambda n: (self._say(f"송장 {len(numbers):,}건의 묶음 이름을 " + (f"'{name}'(으)로 정했습니다." if name else "지웠습니다.")), self.refresh()))
 
     def _limit(self) -> int | None:
         text = self.limit.get().strip()
@@ -619,8 +689,42 @@ class Main:
                 say("출력하지 않았습니다. 용지와 프린터 설정을 확인하세요.", error=True)
         self.task(work, done, say)
 
-    def _sort_key(self, var):
-        return next(k for k, v in SORTS.items() if v[0] == var.get())
+    @staticmethod
+    def _picked_ranks(variables, choices) -> list[str]:
+        by_name = {v[0]: k for k, v in choices.items()}
+        return list(dict.fromkeys(by_name[v.get()] for v in variables if v.get() in by_name))
+
+    def _sort_key(self, variables) -> str:
+        return "+".join(self._picked_ranks(variables, SORTS))
+
+    def preview_order(self):
+        """고른 묶음이 어떤 순서로 나오는지 종이를 쓰기 전에 보여 준다."""
+        keys = {self.group_of[i][0] for i in self.groups.selection() if i in self.group_of}
+        allow = (READY, WAITING) if self.include.get() else (READY,)
+        try:
+            limit = self._limit()
+        except StoreError as e:
+            self._print_say(str(e), error=True)
+            return
+        rows = [s for s in self.shown if self._key(s) in keys and store.state_of(s, self.wms)[0] in allow]
+        rows = store.sort_for_print(rows, self._picked_ranks(self.p_order, store.ORDERS))[:limit]
+        if not rows:
+            self._print_say("왼쪽에서 뽑을 수 있는 묶음을 고르세요.", error=True)
+            return
+        win = self.order_win = tk.Toplevel(self.root)
+        win.title("나오는 순서")
+        win.geometry("980x640")
+        win.transient(self.root)
+        ttk.Label(win, text=f"{len(rows):,}건이 이 순서로 나옵니다" + (f" (앞 {ORDER_ROWS}건만 표시)" if len(rows) > ORDER_ROWS else ""),
+                  font=(FONT, 13, "bold"), padding=12).pack(anchor="w")
+        frame, self.order_list = self._tree(win, [("No.", 56, False), ("동", 60, False), ("판매처", 130, False), ("등록 묶음", 150, False), ("구분", 56, False), ("로케이션", 130, False),
+                                                  ("본품", 230, True), ("본품 수량", 90, False)], 12, style="Big.Treeview")
+        frame.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        for n, s in enumerate(rows[:ORDER_ROWS], 1):
+            goods = store.main_items(s)
+            name = (goods[0].name if goods else "본품 없음") + (f" 외 {len(goods) - 1}" if len(goods) > 1 else "")
+            self.order_list.insert("", "end", values=(n, s.dong or "미등록", s.waybill.brand, f"{s.when} {s.waybill.batch}".strip(), "합포" if s.waybill.is_combined else "단품",
+                                                      store.first_location(s)[-1], name, store.main_qty(s)))
 
     def _set_printing(self, on: bool):
         self.control = Control() if on else None
@@ -674,21 +778,24 @@ class Main:
             return
         printer, paper, item_sort, session = self.p_printer.get(), self.p_paper.get(), self._sort_key(self.p_sort), self.session
         allow, actor = (READY, WAITING) if self.include.get() else (READY,), session.name
+        order, items = self._picked_ranks(self.p_order, store.ORDERS), self._picked_ranks(self.p_sort, SORTS)
 
         count = sum(store.state_of(s, self.wms)[0] in allow for s in rows)
         count = min(count, limit or count)
         if not printer or not count:
             self._print_say("프린터를 고르세요." if not printer else "고른 묶음에 지금 뽑을 수 있는 송장이 없습니다.", error=True)
             return
-        if not messagebox.askokcancel("출력 확인", f"송장 {count:,}건을 '{printer}'({paper})로 뽑습니다.\n조건: {now if now.values else '없음'}\n\n"
+        if not messagebox.askokcancel("출력 확인", f"송장 {count:,}건을 '{printer}'({paper})로 뽑습니다.\n조건: {now if now.values else '없음'}\n순서: {' → '.join(store.ORDERS[k][0] for k in order)}\n\n"
                                       "다른 곳(KSE 등)에서 이미 뽑은 송장이 아닌지 확인하세요.", parent=self.root):
             return
+        save_order(order, items)
 
         def proceed():
             def work(conn, control):
                 dpi, send = self._sender(printer, paper)
+                ordered = store.sort_for_print(rows, order)
                 state = store.current_states(conn, [s.waybill.tracking_no for s in rows])      # 화면을 띄운 뒤 바뀐 것을 뺀다
-                plan = [s.waybill.tracking_no for s in rows if state[s.waybill.tracking_no][0] in allow][:limit]
+                plan = [s.waybill.tracking_no for s in ordered if state[s.waybill.tracking_no][0] in allow][:limit]
                 if not plan:
                     raise StoreError("고른 묶음에 지금 뽑을 수 있는 송장이 없습니다.")
                 with conn, conn.cursor() as cur:
@@ -739,7 +846,8 @@ class Main:
         for name, counted in self.reasons:
             ttk.Radiobutton(right, text=name + ("" if counted else "  (횟수에 안 셈)"), value=name, variable=self.reason, style="Ship.TRadiobutton").pack(anchor="w", pady=1)
         ttk.Label(right, text="③ 프린터와 용지", font=(FONT, 13, "bold")).pack(anchor="w", pady=(12, 4))
-        self.r_printer, self.r_paper, self.r_sort = self._options(right, printers)
+        self.r_printer, self.r_paper = self._options(right, printers)
+        self.r_sort = self._item_ranks(right, "상품 순서")
         ttk.Label(right, text="④ 박스 (바꿀 때만 고르세요)", font=(FONT, 13, "bold")).pack(anchor="w", pady=(12, 4))
         self.r_box = tk.StringVar()
         self.r_boxes = ttk.Combobox(right, textvariable=self.r_box, state="disabled", font=(FONT, 12), height=20)

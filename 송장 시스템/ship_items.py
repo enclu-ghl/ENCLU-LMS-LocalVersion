@@ -24,14 +24,14 @@ def _by_location(i: LabelItem) -> tuple:
     return natural_key(i.location), _name(i)
 
 
-# 화면에 보일 이름과 정렬 기준. 기준이 같으면 로케이션 순으로 놓는다.
-SORTS: dict[str, tuple[str, Callable[[LabelItem], tuple] | None]] = {
+# 화면에 보일 이름과 정렬 기준. "main_first+qty"처럼 이으면 1순위, 2순위다. 기준이 모두 같으면 로케이션 순으로 놓는다.
+SORTS: dict[str, tuple[str, Callable[[LabelItem], object] | None]] = {
     "location": ("로케이션순", _by_location),
-    "main_first": ("본품 먼저, 사은품 나중", lambda i: (bool(item_mark(i)[0]), _by_location(i))),
-    "name": ("상품명순", lambda i: (_name(i), _by_location(i))),
-    "code": ("옵션코드순", lambda i: (natural_key(i.option_code), _by_location(i))),
-    "qty": ("수량 많은 순", lambda i: (-i.qty, _by_location(i))),
-    "original": ("파일 순서 그대로", None),
+    "main_first": ("본품 먼저", lambda i: bool(item_mark(i)[0])),
+    "name": ("상품명순", _name),
+    "code": ("옵션코드순", lambda i: natural_key(i.option_code)),
+    "qty": ("수량 많은 순", lambda i: -i.qty),
+    "original": ("파일 순서", None),
 }
 DEFAULT_SORT = "location"
 
@@ -45,8 +45,13 @@ def merge_items(items: Iterable[LabelItem]) -> tuple[LabelItem, ...]:
     return tuple(merged.values())
 
 
+def known_sort(sort: str) -> bool:
+    return all(k in SORTS for k in sort.split("+"))
+
+
 def prepare_items(items: Iterable[LabelItem], sort: str = DEFAULT_SORT) -> tuple[LabelItem, ...]:
-    if sort not in SORTS:
+    if not known_sort(sort):
         raise ValueError(f"모르는 정렬입니다: {sort}")
-    merged, key = merge_items(items), SORTS[sort][1]
-    return merged if key is None else tuple(sorted(merged, key=key))
+    keys = [SORTS[k][1] for k in sort.split("+")]
+    keys = keys[:keys.index(None)] if None in keys else [*keys, _by_location]      # '파일 순서'면 그 뒤는 파일 순서대로 둔다
+    return tuple(sorted(merge_items(items), key=lambda i: tuple(k(i) for k in keys)))

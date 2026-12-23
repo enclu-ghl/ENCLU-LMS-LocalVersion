@@ -1,15 +1,22 @@
 import gc
+import tempfile
 import threading
 import time
 import tkinter as tk
 import unittest
+from datetime import datetime
+from pathlib import Path
 from unittest import mock
 
 import ship_main
 import ship_store as store
 from ship_auth import SessionEnded
+from ship_model import LabelItem
 from ship_print import PrintError
 from tests.test_ship_store import StoreCase, bill, no
+
+
+REAL_LOAD, REAL_SAVE = ship_main.load_order, ship_main.save_order
 
 
 class FakeSession:
@@ -34,7 +41,7 @@ class MainTest(StoreCase):
     def setUp(self):
         super().setUp()
         self.sheets, self.asked, self.answer, self.broken = [], [], True, False
-        self.papers = {"가짜 프린터": "90x60"}
+        self.papers, self.orders = {"가짜 프린터": "90x60"}, {"order": ["single", "location"], "items": ["location"]}
         try:
             self.root = tk.Tk()
         except tk.TclError as e:
@@ -53,7 +60,8 @@ class MainTest(StoreCase):
             return len(got)
         login = mock.Mock(side_effect=lambda conn, code: FakeSession(code == "팀장"))
         for target, value in (("connect", self.connect_db), ("open_sender", lambda p, paper: (203, send)), ("load_papers", lambda: dict(self.papers)),
-                              ("save_paper", lambda p, paper: self.papers.update({p: paper})), ("ship_auth.login", login), ("ship_auth.logout", mock.Mock()),
+                              ("save_paper", lambda p, paper: self.papers.update({p: paper})), ("load_order", lambda: self.orders),
+                              ("save_order", lambda o, i: self.orders.update(order=o, items=i)), ("ship_auth.login", login), ("ship_auth.logout", mock.Mock()),
                               ("ship_print.list_printers", lambda: ["가짜 프린터"]), ("ship_print.queued", lambda name: 0), ("messagebox.askyesno", ask), ("messagebox.askokcancel", ask),
                               ("messagebox.showwarning", ask)):
             p = mock.patch(f"ship_main.{target}", value)
@@ -133,6 +141,66 @@ class MainTest(StoreCase):
         self.assertEqual([n for n, _, _ in self.labels()], [no(n) for n in range(1, 6)])
         self.assertEqual(self.m.cond["로케이션"].get(), "a-")       # 새로 고쳐도 조건은 남는다
         self.assertEqual([s.waybill.tracking_no for s in self.m.shown], [no(6)])
+
+    def test_order(self):
+        two = [LabelItem("C-1", "가짜 토너", 2, False, "C2")]
+        self.save(bill(1, loc="A-1"), bill(2, items=two), bill(3, loc="B-1", orders=("7", "8")), bill(4, loc="A-2"))
+        for n in range(1, 5):
+            self.wms(n)
+        self.enter()
+        self.show_print()
+
+        def shown():
+            self.m.preview_order()
+            got = [self.m.order_list.item(i, "values")[5] for i in self.m.order_list.get_children()]
+            self.m.order_win.destroy()
+            return got
+        self.assertEqual(shown(), ["A-1", "A-2", "C-1", "B-1"])
+        for var, name in zip(self.m.p_order, ("합포 먼저", "2개 이상 먼저", "로케이션순")):
+            var.set(name)
+        self.m.p_sort[0].set("본품 먼저")
+        self.m.p_sort[1].set("수량 많은 순")
+        self.m.limit.set("3")
+        self.assertEqual(shown(), ["B-1", "C-1", "A-1"])
+        self.m.start_print()
+        self.wait()
+        self.assertIn("순서: 합포 먼저 → 2개 이상 먼저 → 로케이션순", self.asked[-1][1])
+        self.assertEqual(self.query("SELECT tracking_no, seq FROM ship_print_log ORDER BY seq"), [(no(3), 1), (no(2), 2), (no(1), 3)])     # '앞에서 3건'도 고른 순서로 센다
+        self.assertEqual(self.query("SELECT item_sort FROM ship_print_job"), [("main_first+qty",)])
+        self.assertEqual(self.orders, {"order": ["combined", "multi", "location"], "items": ["main_first", "qty"]})
+
+    def test_batches(self):
+        early, late = datetime(2026, 12, 23, 9, 14), datetime(2026, 12, 23, 9, 41)
+        bills = [bill(n, loc=f"A-{9 - n}") for n in range(1, 6)]
+        for w in bills:
+            w.registered = late if w.tracking_no in (no(1), no(3)) else early
+        self.save(*bills)
+        for n in range(1, 6):
+            self.wms(n)
+        self.enter()
+        self.show_print()
+        rows = [self.m.groups.item(i, "values")[3:7] for i in self.m.groups.get_children()]
+        self.assertEqual(rows, [("12-23 09:14", "", "단품", "3"), ("12-23 09:41", "", "단품", "2")])
+        self.m.groups.selection_set(self.m.groups.get_children()[1])
+        self.m.name_batch("싱글")
+        self.wait()
+        second = self.m.groups.get_children()[1]
+        self.assertEqual(self.m.groups.item(second, "values")[4], "싱글")
+        self.assertEqual(self.query("SELECT tracking_no FROM ship_waybill WHERE batch = '싱글' ORDER BY 1"), [(no(1),), (no(3),)])
+        self.m.groups.selection_set(second)                      # 하나만 따로
+        self.m.start_print()
+        self.wait()
+        self.assertEqual(self.query("SELECT tracking_no FROM ship_print_log ORDER BY seq"), [(no(3),), (no(1),)])
+
+    def test_order_file(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch("ship_main.ORDER_FILE", Path(d) / "o.json"):
+            default = {"order": ["single", "location"], "items": ["location"]}
+            self.assertEqual(REAL_LOAD(), default)
+            REAL_SAVE(["multi"], ["qty", "name"])
+            self.assertEqual(REAL_LOAD(), {"order": ["multi"], "items": ["qty", "name"]})
+            for bad in ("[]", "{", '{"order": ["모름"], "items": []}', '{"order": 3}'):
+                ship_main.ORDER_FILE.write_text(bad, encoding="utf-8")
+                self.assertEqual(REAL_LOAD(), default)
 
     def test_bad_condition_prints_nothing(self):
         self.save(bill(1))

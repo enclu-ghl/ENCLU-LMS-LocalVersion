@@ -13,9 +13,9 @@ from typing import Callable, Iterable, Mapping
 
 from psycopg2.extras import Json, execute_values
 
-from ship_files import Waybill
-from ship_items import SORTS, natural_key, prepare_items
-from ship_model import LabelItem
+from ship_files import BATCHES, Waybill
+from ship_items import known_sort, natural_key, prepare_items
+from ship_model import LabelItem, item_mark
 
 RECENT_DAYS = 7                 # 출력 화면에 보일 '아직 안 뽑은 송장'의 기간 (오래된 것은 송장번호로 찾는다)
 LOG_DAYS = 30                   # 기록 화면에 보일 재출력 기간
@@ -66,15 +66,20 @@ def save(conn, waybills: list[Waybill], dongs: Mapping[str, str], actor: str,
     hashes = {no: content_hash(w, dong[no]) for no, w in by_no.items()}
     with conn, conn.cursor() as cur:
         added = {r[0] for r in execute_values(
-            cur, "INSERT INTO ship_waybill (tracking_no, brand, dong, market, service, region, orders, cart_no, content_hash, created_by) "
+            cur, "INSERT INTO ship_waybill (tracking_no, brand, dong, market, service, region, orders, cart_no, content_hash, created_by, registered_at, batch) "
                  "VALUES %s ON CONFLICT (tracking_no) DO NOTHING RETURNING tracking_no",
-            [(no, w.brand, dong[no], w.market, w.service, w.region, list(w.orders), w.cart_nos[0] if w.cart_nos else "", hashes[no], actor)
+            [(no, w.brand, dong[no], w.market, w.service, w.region, list(w.orders), w.cart_nos[0] if w.cart_nos else "", hashes[no], actor, w.registered, w.batch)
              for no, w in by_no.items()], page_size=1000, fetch=True)}
         _put_lines(cur, [by_no[no] for no in added])
         result.new = len(added)
         cur.execute("SELECT tracking_no, content_hash FROM ship_waybill WHERE tracking_no = ANY(%s) ORDER BY tracking_no FOR UPDATE",
                     ([no for no in by_no if no not in added],))
         old = dict(cur.fetchall())
+        rest = [(no, by_no[no].registered, by_no[no].batch) for no in old]
+        if rest:                                             # 등록 시간과 묶음 이름은 라벨 내용이 아니므로 따로 채운다. 파일에 없으면 그대로 둔다
+            execute_values(cur, "UPDATE ship_waybill w SET registered_at = COALESCE(v.at::timestamp, w.registered_at), batch = COALESCE(NULLIF(v.batch, ''), w.batch) "
+                                "FROM (VALUES %s) v (no, at, batch) WHERE w.tracking_no = v.no AND (w.registered_at, w.batch) IS DISTINCT FROM "
+                                "(COALESCE(v.at::timestamp, w.registered_at), COALESCE(NULLIF(v.batch, ''), w.batch))", rest, page_size=1000)
         changed = [no for no, h in old.items() if h != hashes[no]]
         result.same = len(old) - len(changed)
         cur.execute("SELECT DISTINCT tracking_no FROM ship_print_log WHERE tracking_no = ANY(%s)", (changed,))
@@ -96,6 +101,18 @@ def save(conn, waybills: list[Waybill], dongs: Mapping[str, str], actor: str,
         result.updated = len(write)
         _event(cur, "파일 저장", actor, new=result.new, same=result.same, updated=result.updated, conflicts=len(result.conflicts))
     return result
+
+
+def set_batch(conn, numbers: Iterable[str], name: str, actor: str) -> int:
+    """등록 묶음에 이름을 붙인다. 빈 이름이면 지운다."""
+    if name and name not in BATCHES:
+        raise StoreError(f"모르는 묶음 이름입니다: {name}")
+    with conn, conn.cursor() as cur:
+        cur.execute("UPDATE ship_waybill SET batch = %s WHERE tracking_no = ANY(%s) AND batch <> %s", (name, list(numbers), name))
+        n = cur.rowcount
+        if n:
+            _event(cur, "묶음 이름", actor, name=name, count=n)
+    return n
 
 
 def describe_change(old: Saved, new: Waybill, dong: str) -> str:
@@ -126,11 +143,20 @@ class Saved:
     def group(self) -> tuple[str, str]:
         return self.dong, self.waybill.brand
 
+    @property
+    def part(self) -> tuple:
+        """등록 묶음: KSE에 한 번에 올린 송장들."""
+        return *self.group, self.waybill.registered, self.waybill.batch
+
+    @property
+    def when(self) -> str:
+        return f"{self.waybill.registered:%m-%d %H:%M}" if self.waybill.registered else ""
+
 
 def _load(cur, where: str, params: tuple) -> dict[str, Saved]:
     cur.execute("SELECT w.tracking_no, w.service, w.region, w.market, w.brand, w.orders, w.cart_no, w.dong, w.created_at, "
-                f"w.excluded_at IS NOT NULL FROM ship_waybill w WHERE {where}", params)
-    out = {r[0]: Saved(Waybill(r[0], r[1], r[2], r[3], (r[4],), r[4], tuple(r[5]), (r[6],) if r[6] else ()), r[7], r[8], r[9])
+                f"w.excluded_at IS NOT NULL, w.registered_at, w.batch FROM ship_waybill w WHERE {where}", params)
+    out = {r[0]: Saved(Waybill(r[0], r[1], r[2], r[3], (r[4],), r[4], tuple(r[5]), (r[6],) if r[6] else (), registered=r[10], batch=r[11]), r[7], r[8], r[9])
            for r in cur.fetchall()}
     cur.execute("SELECT tracking_no, location, name, qty, is_gift, option_code FROM ship_waybill_line "
                 "WHERE tracking_no = ANY(%s) ORDER BY tracking_no, line_no", (list(out),))
@@ -162,13 +188,40 @@ def superseded(cur, numbers: Iterable[str]) -> set[str]:
     return {r[0] for r in cur.fetchall()}
 
 
-def sort_for_print(rows: Iterable[Saved]) -> list[Saved]:
-    """동 → 브랜드 → 단품/합포 → 첫 로케이션 → 송장번호."""
-    def key(s: Saved):
-        w = s.waybill
-        first = min((natural_key(i.location) for i in w.items), default=natural_key(""))
-        return natural_key(s.dong), natural_key(w.brand), w.is_combined, first, w.tracking_no
-    return sorted(rows, key=key)
+def main_items(s: Saved) -> list[LabelItem]:
+    """사은품·샘플을 뺀 본품 줄."""
+    return [i for i in s.waybill.items if not item_mark(i)[0]]
+
+
+def main_qty(s: Saved) -> int:
+    return sum(i.qty for i in main_items(s))
+
+
+def first_location(s: Saved) -> tuple:
+    return min((natural_key(i.location) for i in s.waybill.items), default=natural_key(""))
+
+
+# 송장이 나오는 순서. 화면에 보일 이름과 기준. 수량은 사은품·샘플을 빼고 센다(넣으면 대부분 2개 이상이 된다).
+ORDERS: dict[str, tuple[str, Callable[[Saved], object]]] = {
+    "single": ("단품 먼저", lambda s: s.waybill.is_combined),
+    "combined": ("합포 먼저", lambda s: not s.waybill.is_combined),
+    "multi": ("2개 이상 먼저", lambda s: main_qty(s) < 2),
+    "one": ("1개짜리 먼저", lambda s: main_qty(s) >= 2),
+    "location": ("로케이션순", first_location),
+    "product": ("같은 상품끼리", lambda s: sorted(natural_key(i.option_code or i.name) for i in main_items(s))),
+    "qty": ("수량 많은 순", lambda s: -main_qty(s)),
+    "kinds": ("상품 종류 많은 순", lambda s: -len({i.option_code or i.name for i in main_items(s)})),
+    "service": ("배송·지역별", lambda s: (s.waybill.service, s.waybill.region)),
+    "batch": ("등록 묶음별", lambda s: (s.waybill.registered or datetime.max, s.waybill.batch)),
+    "order": ("주문번호순", lambda s: natural_key(s.waybill.orders[0] if s.waybill.orders else "")),
+}
+DEFAULT_ORDER = ("single", "location")
+
+
+def sort_for_print(rows: Iterable[Saved], order: Iterable[str] = DEFAULT_ORDER) -> list[Saved]:
+    """동 → 판매처 → order의 1·2·3순위 → 로케이션 → 송장번호. 동과 판매처는 구분지로 나누므로 섞지 않는다."""
+    keys = [ORDERS[k][1] for k in order]
+    return sorted(rows, key=lambda s: (natural_key(s.dong), natural_key(s.waybill.brand), *(k(s) for k in keys), first_location(s), s.waybill.tracking_no))
 
 
 # ── 이지어드민 상태 ──
@@ -257,7 +310,7 @@ def create_job(cur, plan: Iterable[str], printer: str, paper: str, item_sort: st
         raise StoreError("뽑을 송장이 없습니다.")
     if len(set(plan)) != len(plan):
         raise StoreError("같은 송장이 묶음에 두 번 들어 있습니다.")
-    if item_sort not in SORTS:
+    if not known_sort(item_sort):
         raise StoreError(f"모르는 정렬입니다: {item_sort}")
     cur.execute("INSERT INTO ship_print_job (kind, plan, printer, paper, item_sort, pc, actor) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
                 (kind, plan, printer, paper, item_sort, pc, actor))

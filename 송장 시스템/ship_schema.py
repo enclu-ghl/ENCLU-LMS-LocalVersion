@@ -3,6 +3,7 @@
   py -3 ship_schema.py            무엇을 만드는지 보여 주기만 함
   py -3 ship_schema.py --apply    표 만들기 (운영 DB는 백업과 사용자 승인 후에만)
   py -3 ship_schema.py --box      박스 규격 표(ship_box)만 더 만들기
+  py -3 ship_schema.py --batch    송장 표에 등록 시간·묶음 이름 칸만 더하기
   py -3 ship_schema.py --drop     표 지우기 (출력 기록이 있으면 거부)
 
 새 표만 만들고 기존 표는 바꾸지 않는다. 받는 사람 정보를 넣을 칸은 없다.
@@ -30,7 +31,9 @@ CREATE TABLE ship_waybill (
     updated_at   timestamptz,
     updated_by   text,
     excluded_at  timestamptz,
-    excluded_by  text
+    excluded_by  text,
+    registered_at timestamp,
+    batch        text NOT NULL DEFAULT ''
 );
 CREATE INDEX ship_waybill_created ON ship_waybill (created_at);
 
@@ -113,6 +116,12 @@ CREATE TABLE ship_box (
 """
 
 
+def add_batch(conn) -> None:
+    """2026-12-23 전에 만든 송장 표에 칸 두 개를 더한다. 이미 있으면 아무것도 바꾸지 않는다."""
+    with conn, conn.cursor() as cur:
+        cur.execute("ALTER TABLE ship_waybill ADD COLUMN IF NOT EXISTS registered_at timestamp, ADD COLUMN IF NOT EXISTS batch text NOT NULL DEFAULT ''")
+
+
 def add_box(conn) -> None:
     """박스 규격 표를 만들고 기본 규격을 넣는다. 없어도 프로그램은 기본 규격으로 돌아간다."""
     from ship_box import DEFAULT_SIZES
@@ -157,6 +166,7 @@ def main() -> None:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--apply", action="store_true")
     group.add_argument("--box", action="store_true")
+    group.add_argument("--batch", action="store_true")
     group.add_argument("--drop", action="store_true")
     args = parser.parse_args()
     from ship_db import connect
@@ -165,6 +175,9 @@ def main() -> None:
         if args.apply:
             create(conn)
             print("만들었습니다:", ", ".join(TABLES))
+        elif args.batch:
+            add_batch(conn)
+            print("더했습니다: ship_waybill.registered_at, batch")
         elif args.box:
             add_box(conn)
             print("만들었습니다: ship_box")
