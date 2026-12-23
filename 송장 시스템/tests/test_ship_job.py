@@ -8,7 +8,7 @@ from unittest import mock
 
 import ship_job
 import ship_store as store
-from ship_job import Control, print_one, run_job
+from ship_job import Control, print_many, print_one, run_job
 from ship_print import PrintError
 from ship_store import StoreError
 from tests.test_ship_store import StoreCase, bill, no
@@ -93,6 +93,22 @@ class JobTest(StoreCase):
         self.assertEqual(len(self.cur(store.unprinted)), 5)
         run_job(self.conn, job, "시험", 203, self.send, after=3)
         self.assertEqual(self.labels(), list(range(1, 9)))
+
+    def test_waits_for_printer(self):
+        """대기열이 줄어야 다음 묶음을 보낸다. 기다리는 중에도 중지가 듣는다."""
+        self.save(*[bill(n) for n in range(1, 9)])
+        job, control, left = self.job(*range(1, 9)), Control(), [0, 2, 2, 1, 5]
+        seen = []
+
+        def backlog():
+            seen.append(len(self.labels()))
+            if len(left) == 1:
+                control.stop()
+            return left.pop(0) if len(left) > 1 else left[0]
+        control.backlog = backlog
+        with mock.patch.object(control.stopped, "wait", lambda t: None):
+            r = run_job(self.conn, job, "시험", 203, self.send, control)
+        self.assertEqual((seen, self.labels(), r.finished), ([0, 3, 3, 3, 6], [1, 2, 3, 4, 5, 6], False))
 
     def test_db_lost_means_no_paper(self):
         self.save(*[bill(n) for n in range(1, 9)])
@@ -211,6 +227,26 @@ class JobTest(StoreCase):
         with self.assertRaisesRegex(StoreError, "다른 곳에서 뽑는 중"):
             run_job(self.conn, job, "시험", 203, self.send)
         self.assertEqual(self.paper, [])
+
+    def test_print_many(self):
+        self.save(*[bill(n) for n in range(1, 8)])
+        run_job(self.conn, self.job(*range(1, 7)), "시험", 203, self.send)
+        self.wms(2, "배송전 전체 취소")
+        self.wms(3, status="배송")
+        self.paper.clear()
+        many = lambda reason, *ns, **kw: print_many(self.conn, [no(n) for n in ns], reason, "가짜", "90x60", "location", "PC", "시험", 203, self.send, **kw)[1]
+        r = many("박스 변경", 1, 2, 3, 4, 5, 6, 7, 1, 99)
+        self.assertEqual([(p[2], p[3]) for p in self.paper], [(no(n), 1) for n in (1, 4, 5, 6)])       # 같은 번호는 한 번만
+        self.assertEqual({n for n, _ in r.skipped}, {no(2), no(3), no(7), no(99)})
+        self.paper.clear()
+        many("용지 걸림", 4, 1)
+        many("송장 파손", 4)
+        self.assertEqual([(p[2], p[3]) for p in self.paper], [(no(4), 1), (no(1), 1), (no(4), 2)])
+        control = Control()
+        r = many("송장 파손", 1, 4, 5, 6, control=control, progress=lambda a, b: a >= 3 and control.stop())
+        self.assertEqual((r.finished, r.sent), (False, 3))
+        with self.assertRaisesRegex(StoreError, "쓸 수 없는"):
+            many("아무 말", 1)
 
     def test_print_one(self):
         self.save(bill(1))

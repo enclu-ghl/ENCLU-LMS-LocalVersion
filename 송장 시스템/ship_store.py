@@ -395,6 +395,36 @@ def claim_one(conn, tracking: str, reason: str | None, printer: str, paper: str,
         return job_id, cur.fetchone()[0], count + counted
 
 
+def find(cur, text: str, limit: int = 50) -> list[str]:
+    """송장번호·주문번호·장바구니번호가 똑같은 송장번호들. 최근 것부터."""
+    cur.execute("SELECT tracking_no FROM ship_waybill WHERE tracking_no = %s OR cart_no = %s OR %s = ANY(orders) ORDER BY created_at DESC, tracking_no LIMIT %s", (text, text, text, limit))
+    return [r[0] for r in cur.fetchall()]
+
+
+def print_counts(cur, numbers: Iterable[str]) -> dict[str, tuple[int, int]]:
+    """{송장번호: (지난 출력 수, 횟수에 세는 재출력 수)}. 뽑은 적 없으면 없다."""
+    cur.execute("SELECT tracking_no, count(*), count(*) FILTER (WHERE counted) FROM ship_print_log WHERE tracking_no = ANY(%s) GROUP BY 1", (list(numbers),))
+    return {no: (n, counted) for no, n, counted in cur.fetchall()}
+
+
+def claim_reprints(conn, job_id: int, wanted: list[tuple[int, str]], reason: str, actor: str,
+                   unconfirmed: Iterable[str] = ()) -> dict[int, tuple[int, str, int]]:
+    """여러 건 재출력 기록을 한 번에 넣는다. {순번: (기록 번호, 송장번호, 라벨에 찍을 횟수)}. 뽑은 적 없거나 제외된 송장은 빠진다."""
+    marks = set(unconfirmed)
+    with conn, conn.cursor() as cur:
+        cur.execute("SELECT counted FROM ship_reprint_reason WHERE reason = %s AND active", (reason,))
+        found = cur.fetchone()
+        if not found:
+            raise StoreError("쓸 수 없는 재출력 사유입니다.")
+        cur.execute("SELECT tracking_no FROM ship_waybill WHERE tracking_no = ANY(%s) AND excluded_at IS NULL ORDER BY tracking_no FOR UPDATE",
+                    ([no for _, no in wanted],))
+        alive, counts = {r[0] for r in cur.fetchall()}, print_counts(cur, [no for _, no in wanted])
+        rows = [(no, job_id, seq, "reprint", reason, found[0], no in marks, actor) for seq, no in wanted if no in alive and no in counts]
+        got = execute_values(cur, "INSERT INTO ship_print_log (tracking_no, job_id, seq, kind, reason, counted, unconfirmed, actor) VALUES %s "
+                                  "RETURNING seq, id, tracking_no", rows, page_size=1000, fetch=True) if rows else []
+    return {seq: (log_id, no, counts[no][1] + found[0]) for seq, log_id, no in got}
+
+
 # ── 기록 제외 (마스터·팀장) ──
 def set_excluded(conn, tracking: str, excluded: bool, actor: str, note: str, allowed: Callable[[object], bool]) -> None:
     with conn, conn.cursor() as cur:

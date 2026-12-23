@@ -2,6 +2,7 @@
 
   py -3 ship_schema.py            무엇을 만드는지 보여 주기만 함
   py -3 ship_schema.py --apply    표 만들기 (운영 DB는 백업과 사용자 승인 후에만)
+  py -3 ship_schema.py --box      박스 규격 표(ship_box)만 더 만들기
   py -3 ship_schema.py --drop     표 지우기 (출력 기록이 있으면 거부)
 
 새 표만 만들고 기존 표는 바꾸지 않는다. 받는 사람 정보를 넣을 칸은 없다.
@@ -100,6 +101,30 @@ CREATE INDEX ship_event_tracking ON ship_event (tracking_no);
 """
 
 
+BOX_DDL = """
+CREATE TABLE ship_box (
+    name       text PRIMARY KEY,
+    width      numeric NOT NULL CHECK (width > 0),
+    depth      numeric NOT NULL CHECK (depth > 0),
+    height     numeric NOT NULL CHECK (height > 0),
+    active     boolean NOT NULL DEFAULT true,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+"""
+
+
+def add_box(conn) -> None:
+    """박스 규격 표를 만들고 기본 규격을 넣는다. 없어도 프로그램은 기본 규격으로 돌아간다."""
+    from ship_box import DEFAULT_SIZES
+    with conn, conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('ship_box') IS NOT NULL")
+        if cur.fetchone()[0]:
+            raise RuntimeError("이미 있는 표: ship_box. 아무것도 바꾸지 않았습니다.")
+        cur.execute(BOX_DDL)
+        for name, size in DEFAULT_SIZES.items():
+            cur.execute("INSERT INTO ship_box (name, width, depth, height) VALUES (%s, %s, %s, %s)", (name, *size))
+
+
 def existing(cur) -> list[str]:
     cur.execute("SELECT t FROM unnest(%s::text[]) t WHERE to_regclass('public.' || t) IS NOT NULL", (list(TABLES),))
     return [r[0] for r in cur.fetchall()]
@@ -124,12 +149,14 @@ def drop(conn) -> None:
         for t in TABLES:
             if t in found:
                 cur.execute(f"DROP TABLE {t}")
+        cur.execute("DROP TABLE IF EXISTS ship_box")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="송장 시스템 표")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--apply", action="store_true")
+    group.add_argument("--box", action="store_true")
     group.add_argument("--drop", action="store_true")
     args = parser.parse_args()
     from ship_db import connect
@@ -138,6 +165,9 @@ def main() -> None:
         if args.apply:
             create(conn)
             print("만들었습니다:", ", ".join(TABLES))
+        elif args.box:
+            add_box(conn)
+            print("만들었습니다: ship_box")
         elif args.drop:
             drop(conn)
             print("지웠습니다.")

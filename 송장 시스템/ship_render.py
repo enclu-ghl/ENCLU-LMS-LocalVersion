@@ -34,6 +34,7 @@ HEADER_LINES_MM = (DONG_MM, SMALL_MM, SMALL_MM, SMALL_MM, REPRINT_MM)
 MARK_MM = 2.2              # 상품명 앞 '샘플'·'사은품' 상자 글자
 NAME_MAX_LINES = 6         # 이보다 긴 이름만 가운데를 줄인다 (실측 최대 55자는 모두 들어감)
 NAME_TAIL_CHARS = 20
+UNKNOWN_BOX = "박스 확인"
 _WORD = re.compile(r"[0-9A-Za-z.]")
 
 
@@ -260,9 +261,14 @@ def _draw_page(data: LabelData, page: Page, dpi: int, fmt: LabelFormat, dots: in
     if right - left - bar.width < px(HEADER_MIN_MM):
         raise ValueError(f"막대 폭이 넓어 용지({fmt.key}, {dpi}dpi)에 주문 정보를 넣을 자리가 없습니다.")
     img.paste(bar, (left, top))
-    _put(draw, (left, top + lay.barcode_h, left + bar.width, top + lay.head_h - pad),
-         data.tracking_no, small, bold=True, align="center")
     texts, tx = header_texts(data), left + bar.width
+    under = (left, top + lay.barcode_h, left + bar.width, top + lay.head_h - pad)
+    if data.box:                                             # 오른쪽 위를 박스 이름에 내주고 배송은 바코드 아래로 옮긴다
+        half = left + round(bar.width * 0.52)
+        _put(draw, (left + 3 * pad, under[1], half, under[3]), data.tracking_no, small, bold=True)
+        _put(draw, (half + pad, under[1], under[2] - 3 * pad, under[3]), texts[0], small, bold=True, align="right")
+    else:
+        _put(draw, under, data.tracking_no, small, bold=True, align="center")
     reprint_at = len(texts) - 1 if data.reprint_count else -1
     y = top
     for i, text in enumerate(texts):
@@ -277,7 +283,13 @@ def _draw_page(data: LabelData, page: Page, dpi: int, fmt: LabelFormat, dots: in
                 room = round((right - tx) * 0.35)
                 _put(draw, (tx, y, tx + room, y + h), data.dong, size, bold=True)
                 sx = tx + min(room, round(_font(size, True).getlength(_clean(data.dong)))) + 3 * pad
-            _put(draw, (sx, y, right, y + h), text, px(SERVICE_MM), bold=True)
+            if data.box:
+                known = data.box != UNKNOWN_BOX              # 모르는 박스는 검은 바탕으로 눈에 띄게
+                if not known:
+                    draw.rectangle((sx, y, right, y + h), fill=0)
+                _put(draw, (sx + (0 if known else pad), y, right, y + h), data.box, size, bold=True, align="left" if known else "center", fill=int(not known))
+            else:
+                _put(draw, (sx, y, right, y + h), text, px(SERVICE_MM), bold=True)
         else:
             if text.startswith("장바구니 "):
                 text = fit_cart(text, small_font(dpi, fmt.scale), right - tx)

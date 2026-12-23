@@ -34,6 +34,7 @@ class LabelData:
     cart_no: str = ""
     order_count: int = 1           # 이 송장에 묶인 주문번호 수 (2 이상 = 합포)
     dong: str = ""
+    box: str = ""                  # 박스 이름, '박스 확인' 등. 비면 찍지 않는다
 
 
 _MARK = re.compile(r"\s*[\[◀(<【]\s*(샘플|사은품|증정품?|비매품)\s*[\]▶)>】]\s*")

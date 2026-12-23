@@ -153,3 +153,16 @@ def send(name: str, pages: Iterable[Image.Image], doc_name: str, paper_mm: tuple
             raise
         raise PrintError(f"{count}장을 보낸 뒤 멈췄습니다: {e}") from e
     return count
+
+
+def queued(name: str) -> int:
+    """프린터 대기열에 남은 인쇄 작업 수."""
+    try:
+        import win32print
+        handle = win32print.OpenPrinter(name)
+        try:
+            return len(win32print.EnumJobs(handle, 0, 999, 1))
+        finally:
+            win32print.ClosePrinter(handle)
+    except Exception as e:
+        raise PrintError(f"프린터 대기열을 확인하지 못했습니다 ({type(e).__name__}).") from e

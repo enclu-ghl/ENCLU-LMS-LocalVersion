@@ -54,7 +54,7 @@ class MainTest(StoreCase):
         login = mock.Mock(side_effect=lambda conn, code: FakeSession(code == "팀장"))
         for target, value in (("connect", self.connect_db), ("open_sender", lambda p, paper: (203, send)), ("load_papers", lambda: dict(self.papers)),
                               ("save_paper", lambda p, paper: self.papers.update({p: paper})), ("ship_auth.login", login), ("ship_auth.logout", mock.Mock()),
-                              ("ship_print.list_printers", lambda: ["가짜 프린터"]), ("messagebox.askyesno", ask), ("messagebox.askokcancel", ask),
+                              ("ship_print.list_printers", lambda: ["가짜 프린터"]), ("ship_print.queued", lambda name: 0), ("messagebox.askyesno", ask), ("messagebox.askokcancel", ask),
                               ("messagebox.showwarning", ask)):
             p = mock.patch(f"ship_main.{target}", value)
             p.start()
@@ -184,7 +184,7 @@ class MainTest(StoreCase):
         self.assertEqual(self.m.jobs.item(job, "values")[2:6], ("멈춤", "2", "0", "2"))
         self.broken = False
         self.m.start_resume()
-        self.assertIn("묶음을 고르고", self.m.p_text.get())        # 번호를 안 넣으면 안 뽑는다
+        self.assertIn("묶음을 고르고", self.m.status.get())        # 번호를 안 넣으면 안 뽑는다
         self.m.jobs.selection_set(job)
         self.m.last_no.insert(0, "0")
         self.m.start_resume()
@@ -200,10 +200,10 @@ class MainTest(StoreCase):
         self.m.scan.insert(0, "ㅏ" + no(1)[1:])                   # 한글 입력 상태의 스캐너
         self.m.look_up()
         self.wait()
-        self.assertEqual(self.m.one_btn.cget("text"), "처음 출력")
+        self.assertEqual(self.m.one_btn.cget("text"), "이 송장 처음 출력")
         self.m.start_one()
         self.wait()
-        self.assertEqual(self.m.one_btn.cget("text"), "재출력")
+        self.assertEqual(self.m.one_btn.cget("text"), "이 송장만 재출력")
         self.m.start_one()                                       # 사유 없이 누름
         self.assertEqual((self.asked[-1][0], len(self.labels())), ("재출력 사유", 1))
         self.m.reason.set("박스 변경")
@@ -219,6 +219,127 @@ class MainTest(StoreCase):
         self.m.look_up("K9999999999999")
         self.wait()
         self.assertIn("저장된 송장이 아닙니다", self.m.one_text.get())
+
+    def test_many_reprint(self):
+        self.save(*[bill(n) for n in range(1, 7)])
+        for n in range(1, 7):
+            self.wms(n)
+        self.enter()
+        self.show_print()
+        self.m.limit.set("5")
+        self.m.start_print()
+        self.wait()
+        self.wms(4, status="배송")                                # 이미 배송 처리된 송장은 한꺼번에 안 나온다
+        self.m.jobs.selection_set(self.m.jobs.get_children()[0])
+        self.m.from_no.insert(0, "2")
+        self.m.to_no.insert(0, "4")
+        self.m.pick_range()
+        self.wait()
+        self.m.add_text(f"{no(5)}\t다른 칸\n{no(6)} {no(5)} {no(99)}")
+        self.wait()
+        self.assertIn(no(99), self.m.status.get())
+        self.assertEqual({n: self.m._together(r) for n, r in self.m.r_rows.items()}, {no(2): True, no(3): True, no(4): False, no(5): True, no(6): False})
+        self.m.r_printer.set("가짜 프린터")
+        before = len(self.sheets)
+        self.m.start_many()                                       # 사유 없이
+        self.assertEqual((self.asked[-1][0], len(self.sheets)), ("재출력 사유", before))
+        self.m.reason.set("송장 파손")
+        self.m.start_many()
+        self.wait()
+        self.assertEqual([(n, k) for n, k, _ in self.labels()][5:], [(no(2), "reprint"), (no(3), "reprint"), (no(5), "reprint")])
+        self.assertEqual(len(self.sheets), before + 3)
+        self.assertEqual((set(self.m.r_rows), self.m.reason.get()), ({no(4), no(6)}, ""))
+        self.m.drop_rows(list(self.m.r_rows))
+        self.assertEqual(self.m.r_list.get_children(), ())
+
+    def test_scans_pile_up(self):
+        self.save(bill(1), bill(2))
+        self.enter()
+        for n in (1, 2, 1):
+            self.m.look_up(no(n))
+            self.wait()
+        self.assertEqual(self.m.r_list.get_children(), (no(1), no(2)))
+        self.assertEqual(self.m.one[0].waybill.tracking_no, no(1))
+
+    def test_nothing_printable_tells_why(self):
+        self.save(bill(1))
+        self.wms(1, status="배송")
+        self.enter()
+        self.show_print()
+        self.assertIn("'확인할 송장' 화면", self.m.p_text.get())
+        self.assertEqual([self.m.badges[n].cget("text") for n in (1, 4)], ["", "1"])
+        self.m.toggle_more()
+        self.assertTrue(self.m.more.winfo_manager())
+
+    def box_data(self):
+        self.run_sql("CREATE TABLE box_combinations (combo_key text PRIMARY KEY, box_name text NOT NULL, updated_at timestamp DEFAULT now());"
+                     "CREATE TABLE products (product_code text PRIMARY KEY, width numeric, depth numeric, height numeric, updated_at timestamp DEFAULT now());"
+                     "INSERT INTO box_combinations VALUES ('다른것', 'B-34')")
+
+    def test_box_page(self):
+        self.box_data()
+        self.save(bill(1), bill(2), bill(3))
+        self.enter()
+        page = self.m.box_page
+        self.assertEqual(self.m.badges[6].cget("text"), "3")
+        row = page.tree.get_children()[0]
+        self.assertEqual(page.tree.item(row, "values")[:2], ("박스 확인", "3"))
+        page.tree.selection_set(row)
+        self.root.update()
+        page.save_size()                                         # 크기 없이
+        self.assertIn("숫자", self.m.status.get())
+        for e in page.size:
+            e.insert(0, "8")
+        page.save_size()
+        self.wait()
+        self.assertEqual((self.m.badges[6].cget("text"), page.tree.get_children()), ("", ()))
+        page.show_state.set("")
+        page.fill()
+        self.assertEqual(page.tree.item(page.tree.get_children()[0], "values")[0], "계산 추천")
+        page.tree.selection_set(page.tree.get_children()[0])
+        self.root.update()
+        page.name.set("B-34")
+        page.save_combo()
+        self.wait()
+        self.assertEqual(page.tree.item(page.tree.get_children()[0], "values")[0:3:2], ("지정됨", "B-34"))
+        self.assertEqual(self.query("SELECT kind, actor FROM ship_event WHERE kind LIKE 'box%%' ORDER BY id"), [("box_product", "시험 직원"), ("box_combo", "시험 직원")])
+        page.open_sizes()
+        page.win_entries[0].insert(0, "B-99")
+        for e in page.win_entries[1:]:
+            e.insert(0, "50")
+        page.win_save(True)
+        self.wait()
+        self.assertIn("표가 아직", self.m.status.get())           # 규격 표가 없으면 알린다
+
+    def test_box_change_reprint(self):
+        self.box_data()
+        self.save(bill(1), bill(2))
+        self.wms(1), self.wms(2)
+        store.claim_one(self.conn, no(1), None, "가짜", "90x60", "location", "PC", "시험")
+        self.enter()
+        self.m.r_printer.set("가짜 프린터")
+        self.m.look_up(no(1))
+        self.wait()
+        self.assertIn("박스: 박스 확인", self.m.one_text.get())
+        self.m.reason.set("박스 변경")
+        self.m.start_one()                                       # 바꿀 박스를 안 고름
+        self.assertEqual((self.asked[-1][0], self.sheets), ("박스 변경", []))
+        self.m.r_box.set("B-53")
+        self.m.start_one()
+        self.wait()
+        self.assertEqual((len(self.sheets), self.m.box.label(bill(2).items)), (1, "B-53"))    # 같은 조합의 다른 송장에도 쓰인다
+
+    def test_find_by_order(self):
+        self.save(bill(1, orders=("777",)), bill(2, orders=("888", "999")))
+        self.enter()
+        self.m.find.insert(0, "999")
+        self.m.search_top()
+        self.wait()
+        self.assertEqual((self.m.tabs.index("current"), self.m.one[0].waybill.tracking_no), (3, no(2)))
+        self.m.find.insert(0, "12345")
+        self.m.search_top()
+        self.wait()
+        self.assertIn("번호가 아닙니다", self.m.one_text.get())
 
     def test_late_answer_does_not_replace_newer_scan(self):
         self.save(bill(1), bill(2))

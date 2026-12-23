@@ -23,7 +23,7 @@ from ship_render import FORMATS, render
 from ship_upload import make_upload
 
 MAX_ROWS = 3000                        # 목록에 한 번에 보일 줄 수 (건수 계산은 전체로 한다)
-PREVIEW = (520, 640)
+PREVIEW = (420, 640)
 FONT = "맑은 고딕"
 BLOCK, WARN, OK = "막음", "경고", "정상"
 COLORS = {BLOCK: "#B3261E", WARN: "#8A5A00", OK: "#1B1F24"}
@@ -51,6 +51,7 @@ class App:
         self.page = 0
         self.q: queue.Queue = queue.Queue()
         self.busy = False
+        self.box_of = lambda w: ""                 # ship_main이 박스 이름을 넣어 준다
         self._style()
         self._build()
 
@@ -70,7 +71,7 @@ class App:
         self.up_btn = ttk.Button(top, text="업로드 파일 만들기", style="Ship.TButton", command=self.upload)
         self.up_btn.pack(side="left", padx=(8, 0))
         if self.on_save:
-            ttk.Button(top, text="출력용으로 저장", style="Ship.TButton", command=self.save).pack(side="left", padx=(8, 0))
+            ttk.Button(top, text="저장하고 출력 화면으로 ▶", style="Ship.TButton", command=self.save).pack(side="left", padx=(8, 0), before=self.up_btn)
         self.status = tk.StringVar(value="KSE 주문 파일(53열)과 이지어드민 원본을 한 번에 골라 주세요. 여러 개도 됩니다.")
         self.status_label = ttk.Label(top, textvariable=self.status, font=(FONT, 10), wraplength=860)
         self.status_label.pack(side="left", padx=12)
@@ -117,16 +118,16 @@ class App:
         self.filter = tk.StringVar(value="전체")
         for name in ("전체", BLOCK, WARN, OK, "단품", "합포"):
             ttk.Radiobutton(bar, text=name, value=name, variable=self.filter, command=self.fill_list).pack(side="left", padx=(0, 8))
-        ttk.Label(bar, text="번호 찾기", font=(FONT, 10)).pack(side="left", padx=(8, 4))
+        ttk.Label(bar, text="찾기", font=(FONT, 10)).pack(side="left", padx=(4, 4))
         self.find = tk.StringVar()
-        entry = ttk.Entry(bar, textvariable=self.find, width=20, font=(FONT, 10))
+        entry = ttk.Entry(bar, textvariable=self.find, width=16, font=(FONT, 10))
         entry.pack(side="left")
         entry.bind("<Return>", lambda e: self.fill_list())
         self.only_btn = ttk.Button(bar, text="사은품 조건 풀기", command=self.clear_only)
         self.count = tk.StringVar()
         ttk.Label(tab, textvariable=self.count, font=(FONT, 9)).pack(side="bottom", anchor="w", pady=(6, 0))
-        self.tree = self._tree(tab, [("상태", 50, False), ("송장번호", 125, False), ("주문번호", 150, False),
-                                     ("동", 44, False), ("구분", 48, False), ("줄", 36, False), ("확인할 내용", 240, True)], show="headings")
+        self.tree = self._tree(tab, [("상태", 50, False), ("송장번호", 116, False), ("주문번호", 116, False),
+                                     ("동", 44, False), ("구분", 48, False), ("줄", 36, False), ("확인할 내용", 140, True)], show="headings")
         for state, color in COLORS.items():
             self.tree.tag_configure(state, foreground=color)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
@@ -400,7 +401,7 @@ class App:
                 sort = next(k for k, v in SORTS.items() if v[0] == self.sort.get())
                 try:
                     self.pages = render(to_label(self.selected, f"{date.today():%Y-%m-%d}", sort=sort,
-                                                   dongs=self.dongs), 203,
+                                                   dongs=self.dongs, box=self.box_of(self.selected)), 203,
                                         FORMATS[self.format.get()])
                 except ValueError as e:
                     message = str(e)

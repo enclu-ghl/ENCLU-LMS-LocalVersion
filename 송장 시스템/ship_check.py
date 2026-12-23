@@ -135,8 +135,8 @@ def gift_summary(waybills: list[Waybill]) -> list[GiftSummary]:
 
 
 def to_label(w: Waybill, date: str, seq: int = 1, total: int = 1, sort: str = DEFAULT_SORT,
-             dongs: dict[str, str] | None = None, reprint_count: int = 0) -> LabelData:
+             dongs: dict[str, str] | None = None, reprint_count: int = 0, box: str = "") -> LabelData:
     return LabelData(w.tracking_no, w.service, w.region, w.orders[0] if w.orders else "", w.brand, w.market,
                      prepare_items(w.items, sort), date, seq, total, reprint_count,
                      cart_no=w.cart_nos[0] if w.cart_nos else "", order_count=max(1, len(w.orders)),
-                     dong=(dongs or {}).get(w.brand, ""))
+                     dong=(dongs or {}).get(w.brand, ""), box=box)

@@ -1,4 +1,4 @@
-"""송장 시스템 — 로그인·파일·출력·재출력·기록 화면 (AX-20261029-01 3-1단계, 서버 PC 전용).
+"""송장 시스템 — 로그인·파일·출력·재출력·박스·기록 화면 (AX-20261029-01 3-1단계, 서버 PC 전용).
 
 실행: py -3 ship_main.py
 DB 작업과 출력은 화면과 다른 스레드에서 하고, 스레드마다 연결을 새로 연다. 판단은 ship_store·ship_job이 한다.
@@ -8,21 +8,24 @@ from __future__ import annotations
 import json
 import platform
 import queue
+import re
 import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
 
 import ship_auth
+import ship_box
 import ship_print
 import ship_schema
 import ship_store as store
 from ship_app import COLORS, FONT, OK, WARN, App, BLOCK
+from ship_box_ui import BoxPage
 from ship_db import DbError, connect
 from ship_files import Waybill
 from ship_filter import ALL, CHOICES, TEXTS, Filter
 from ship_items import DEFAULT_SORT, SORTS, natural_key
-from ship_job import PAPERS, Control, print_one, run_job
+from ship_job import PAPERS, Control, print_many, print_one, run_job
 from ship_render import FORMATS, mm_px, render_separator
 from ship_store import CHECK, READY, STOP, WAITING, StoreError
 
@@ -30,7 +33,21 @@ PAPER_FILE = Path(__file__).resolve().parent / "ship_printers.json"        # PC�
 STATES = (READY, WAITING, CHECK, STOP)
 KINDS = {"first": "처음", "resume": "이어 뽑기", "reprint": "재출력"}
 JOB_STATES = {"running": "진행 중/끊김", "stopped": "멈춤", "done": "끝"}
+MAIN_CONDITIONS = ("동", "판매처", "구분")       # 늘 보이는 조건. 나머지는 '조건 더 보기'
+LIST_MAX = 500                  # 한꺼번에 재출력할 수 있는 최대 건수
 ODD_ROWS = 500                  # 막힌 송장 목록에 그릴 최대 줄 수 (수만 줄이면 화면이 멈춘다)
+# 웹앱과 같은 색 (남색 메뉴, 주요 동작 파랑)
+NAVY, NAVY_ON, BLUE, BLUE_ON, GRAY, SOFT = "#14213D", "#2563EB", "#2563EB", "#1D4ED8", "#A9B1BD", "#C9D3E6"
+PAGES = (                       # 메뉴 이름, 한 줄 설명. 순서가 화면 번호다
+    ("파일 넣기", "KSE 주문 파일과 이지어드민 원본을 넣고 검사한 뒤 저장합니다."),
+    ("출력", "동과 판매처별로 골라 처음 출력합니다."),
+    ("이어 뽑기", "용지 걸림이나 끊김으로 멈춘 묶음을 이어서 뽑습니다."),
+    ("재출력", "이미 뽑은 송장을 다시 뽑습니다. 여러 건을 한꺼번에 할 수 있습니다."),
+    ("확인할 송장", "취소·보류·배송 처리로 자동 출력에서 빠진 송장과 이유입니다."),
+    ("재출력 기록", "누가 언제 왜 다시 뽑았는지 봅니다."),
+    ("박스", "라벨에 찍히는 박스를 정하고 고칩니다."),
+)
+MENU = (("매일 하는 일", (0, 1, 3)), ("문제가 생겼을 때", (2, 4)), ("관리", (6, 5)))
 SHOW_ERRORS = (StoreError, DbError, ship_print.PrintError, ship_auth.LoginError)
 
 
@@ -59,12 +76,26 @@ def clean_scan(raw: str) -> str:
     return "K" + text[1:] if text[:1] == "ㅏ" else text
 
 
+class Primary(tk.Button):
+    """화면마다 하나뿐인 주요 동작 단추. 누를 수 없을 때는 회색."""
+
+    def __init__(self, parent, text, command, **kw):
+        super().__init__(parent, text=text, command=command, font=(FONT, 14, "bold"), fg="white", disabledforeground="white", activeforeground="white",
+                         activebackground=BLUE_ON, relief="flat", bd=0, pady=10, cursor="hand2")
+        self.configure(state=kw.get("state", "normal"))
+
+    def configure(self, **kw):
+        if "state" in kw:
+            kw["bg"] = BLUE if kw["state"] == "normal" else GRAY
+        return super().configure(**kw)
+
+
 class Main:
     def __init__(self, root):
         self.root = root
         root.title("송장 시스템")
         root.geometry("1320x860")
-        root.minsize(1120, 700)
+        root.minsize(1240, 720)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.session = None
         self.q: queue.Queue = queue.Queue()
@@ -72,7 +103,21 @@ class Main:
         self.control: Control | None = None            # 출력 중일 때만 있다
         self.screen = 0                                # 로그인이 끝나면 올라간다. 옛 화면 앞으로 온 결과는 버린다
         self.pc = platform.node()
+        self.box = ship_box.Boxes()
         self._login_screen()
+
+    # ── 연습 모드(ship_practice)가 바꿔 끼우는 곳 ──
+    def _connect(self):
+        return connect()
+
+    def _sender(self, printer, paper):
+        return open_sender(printer, paper)
+
+    def _save(self, conn, waybills, dongs, overwrite):
+        return store.save(conn, waybills, dongs, self.session.name, overwrite)
+
+    def _logout(self, conn, session):
+        ship_auth.logout(conn, session)
 
     # ── 다른 스레드에서 일하기 ──
     def task(self, work, done=lambda r: None, say=None, failed=lambda: None):
@@ -83,7 +128,7 @@ class Main:
         def body():
             conn = None
             try:
-                conn = connect()
+                conn = self._connect()
                 if session:
                     session.verify(conn)
                 self.q.put((done, work(conn), screen))
@@ -169,35 +214,99 @@ class Main:
     def enter(self, got):
         self.session, self.leader, self.reasons = got
         self.login.destroy()
-        top = ttk.Frame(self.root, padding=(16, 8, 16, 0))
+        style = ttk.Style(self.root)
+        style.layout("Hidden.TNotebook.Tab", [])                # 탭 대신 왼쪽 메뉴로 옮겨 다닌다
+        style.configure("Hidden.TNotebook", borderwidth=0)
+        style.configure("Big.Treeview", font=(FONT, 12), rowheight=34)
+        style.configure("Big.Treeview.Heading", font=(FONT, 11, "bold"))
+        style.configure("Ship.TRadiobutton", font=(FONT, 11))
+        style.configure("Ship.TCheckbutton", font=(FONT, 11))
+        self._build_menu()
+        self._build_running()
+        top = ttk.Frame(self.root, padding=(16, 12, 16, 4))
         top.pack(fill="x")
-        ttk.Label(top, text=f"{self.session.name} · {self.pc}", font=(FONT, 10, "bold")).pack(side="right")
+        ttk.Label(top, text="찾기", font=(FONT, 12, "bold")).pack(side="left")
+        self.find = ttk.Entry(top, font=(FONT, 14), width=22)
+        self.find.pack(side="left", padx=8)
+        self.find.bind("<Return>", lambda e: self.search_top())
+        ttk.Label(top, text="송장·주문·장바구니 번호", font=(FONT, 10), foreground="#5B6472").pack(side="left")
         self.status = tk.StringVar()
-        self.status_label = ttk.Label(top, textvariable=self.status, font=(FONT, 10), wraplength=1000)
-        self.status_label.pack(side="left")
-        self.tabs = ttk.Notebook(self.root)
-        self.tabs.pack(fill="both", expand=True, padx=8, pady=8)
-        frames = [ttk.Frame(self.tabs) for _ in range(4)]
-        for frame, title in zip(frames, ("파일·검사", "출력", "재출력", "기록")):
-            self.tabs.add(frame, text=title)
+        self.status_label = ttk.Label(top, textvariable=self.status, font=(FONT, 12, "bold"), wraplength=560, justify="right")
+        self.status_label.pack(side="right")
+        self.tabs = ttk.Notebook(self.root, style="Hidden.TNotebook")
+        self.tabs.pack(fill="both", expand=True)
+        frames = []
+        for title, guide in PAGES:
+            page = ttk.Frame(self.tabs)
+            self.tabs.add(page, text=title)
+            head = ttk.Frame(page, padding=(16, 4, 16, 0))
+            head.pack(fill="x")
+            ttk.Label(head, text=title, font=(FONT, 18, "bold")).pack(side="left")
+            ttk.Label(head, text=guide, font=(FONT, 11), foreground="#5B6472").pack(side="left", padx=12, pady=(6, 0))
+            frames.append(ttk.Frame(page))
+            frames[-1].pack(fill="both", expand=True)
         self.files = App(self.root, host=frames[0], on_save=self.save_files)
+        self.files.box_of = lambda w: self.box.label(w.items)
         try:
             printers = ship_print.list_printers()
         except ship_print.PrintError as e:
             printers = []
             self._say(str(e), error=True)
         self._build_print(frames[1], printers)
-        self._build_reprint(frames[2], printers)
-        self._build_log(frames[3])
+        self._build_jobs(frames[2])
+        self._build_reprint(frames[3], printers)
+        self._build_odd(frames[4])
+        self._build_log(frames[5])
+        self.box_page = BoxPage(self, frames[6], Primary)
         self.tabs.bind("<<NotebookTabChanged>>", self._tab_changed)
+        self._show_menu()
+        self.refresh()
+
+    # ── 왼쪽 메뉴 ──
+    def _build_menu(self):
+        side = tk.Frame(self.root, bg=NAVY, width=210)
+        side.pack(side="left", fill="y")
+        side.pack_propagate(False)
+        tk.Label(side, text="송장 시스템", bg=NAVY, fg="white", font=(FONT, 16, "bold")).pack(anchor="w", padx=16, pady=(18, 6))
+        self.menu, self.badges = {}, {}
+        for section, pages in MENU:
+            tk.Label(side, text=section, bg=NAVY, fg=SOFT, font=(FONT, 10)).pack(anchor="w", padx=16, pady=(16, 4))
+            for n in pages:
+                row = tk.Frame(side, bg=NAVY, cursor="hand2")
+                row.pack(fill="x", padx=8, pady=1)
+                name = tk.Label(row, text=PAGES[n][0], bg=NAVY, fg="white", font=(FONT, 13), pady=8, padx=10, anchor="w")
+                name.pack(side="left", fill="x", expand=True)
+                badge = tk.Label(row, bg=NAVY, fg="white", font=(FONT, 11, "bold"), padx=10)
+                badge.pack(side="right", fill="y")
+                for w in (row, name, badge):
+                    w.bind("<Button-1>", lambda e, n=n: self.tabs.select(n))
+                self.menu[n], self.badges[n] = (row, name, badge), badge
+        tk.Label(side, text=f"{self.session.name}\n{self.pc}", bg=NAVY, fg=SOFT, font=(FONT, 10), justify="left").pack(side="bottom", anchor="w", padx=16, pady=14)
+
+    def _show_menu(self):
+        now = self.tabs.index("current")
+        for n, widgets in self.menu.items():
+            for w in widgets:
+                w.configure(bg=NAVY_ON if n == now else NAVY)
+
+    def _badge(self, n, count):
+        self.badges[n].configure(text=f"{count:,}" if count else "")
+
+    def search_top(self):
+        text = self.find.get()
+        self.find.delete(0, "end")
+        if text.strip():
+            self.tabs.select(3)
+            self.look_up(clean_scan(text))
 
     def _tab_changed(self, _event):
+        self._show_menu()
         n = self.tabs.index("current")
-        if n == 1 and not self.control:
+        if n in (1, 2, 4, 6) and not self.control:
             self.refresh()
-        elif n == 2:
-            self.scan.focus_set()
         elif n == 3:
+            self.scan.focus_set()
+        elif n == 5:
             self.refresh_log()
 
     # ── 파일 저장 ──
@@ -211,12 +320,14 @@ class Main:
                     + "\n".join(f"{no}: {r.changes[no]}"[:200] for no in r.conflicts[:8]) + ("\n…" if len(r.conflicts) > 8 else "")
                     + "\n\n새 내용으로 바꿀까요? 바꿔도 라벨은 재출력해야 새로 나옵니다.", parent=self.root, default="no"):
                 self.save_files(waybills, dongs, r.conflicts)
-        self.task(lambda conn: store.save(conn, waybills, dongs, self.session.name, overwrite), done)
+                return
+            self.tabs.select(1)
+        self.task(lambda conn: self._save(conn, waybills, dongs, overwrite), done)
 
     # ── 출력 화면 ──
-    def _tree(self, parent, columns, height=8, mode="browse"):
+    def _tree(self, parent, columns, height=8, mode="browse", style="Ship.Treeview"):
         frame = ttk.Frame(parent)
-        tree = ttk.Treeview(frame, columns=[c[0] for c in columns], show="headings", height=height, selectmode=mode, style="Ship.Treeview")
+        tree = ttk.Treeview(frame, columns=[c[0] for c in columns], show="headings", height=height, selectmode=mode, style=style)
         for name, width, stretch in columns:
             tree.heading(name, text=name)
             tree.column(name, width=width, minwidth=40, stretch=stretch)
@@ -229,98 +340,174 @@ class Main:
     def _options(self, parent, printers):
         """프린터·용지·정렬 고르기. (프린터, 용지, 정렬) 변수를 돌려준다."""
         saved = load_papers()
-        printer, paper, sort = tk.StringVar(), tk.StringVar(value=PAPERS[0]), tk.StringVar(value=SORTS[DEFAULT_SORT][0])
+        first = next((p for p in printers if p in saved), "")      # 이 PC에서 용지를 확인한 적 있는 프린터를 미리 골라 둔다
+        printer, paper, sort = tk.StringVar(value=first), tk.StringVar(value=saved.get(first, PAPERS[0])), tk.StringVar(value=SORTS[DEFAULT_SORT][0])
         for title, var, values in (("프린터", printer, printers), ("용지", paper, PAPERS), ("상품 정렬", sort, [v[0] for v in SORTS.values()])):
-            ttk.Label(parent, text=title, font=(FONT, 10)).pack(anchor="w")
-            box = ttk.Combobox(parent, textvariable=var, values=list(values), state="readonly", font=(FONT, 10))
-            box.pack(fill="x", pady=(2, 8))
+            row = ttk.Frame(parent)
+            row.pack(fill="x", pady=3)
+            ttk.Label(row, text=title, font=(FONT, 11), width=8).pack(side="left")
+            box = ttk.Combobox(row, textvariable=var, values=list(values), state="readonly", font=(FONT, 11))
+            box.pack(side="left", fill="x", expand=True)
             if var is printer:
                 box.bind("<<ComboboxSelected>>", lambda e: paper.set(saved.get(printer.get(), paper.get())))
         return printer, paper, sort
 
+    def _build_running(self):
+        """출력 진행 표시. 어느 화면에 있든 아래에 보인다."""
+        bar = ttk.Frame(self.root, padding=(16, 0, 16, 10))
+        bar.pack(side="bottom", fill="x")
+        self.stop_btn = ttk.Button(bar, text="중지", command=self.stop, state="disabled", style="Ship.TButton")
+        self.stop_btn.pack(side="right")
+        self.pause_btn = ttk.Button(bar, text="일시정지", command=self.pause, state="disabled", style="Ship.TButton")
+        self.pause_btn.pack(side="right", padx=8)
+        self.run_text = tk.StringVar(value="출력 대기")
+        ttk.Label(bar, textvariable=self.run_text, font=(FONT, 11), width=26).pack(side="left")
+        self.bar = ttk.Progressbar(bar, maximum=1)
+        self.bar.pack(side="left", fill="x", expand=True, padx=8)
+
     def _build_print(self, tab, printers):
-        right = ttk.Frame(tab, padding=12, width=330)
+        right = ttk.Frame(tab, padding=16, width=380)
         right.pack(side="right", fill="y")
         right.pack_propagate(False)
+        ttk.Label(right, text="② 프린터와 용지", font=(FONT, 13, "bold")).pack(anchor="w", pady=(0, 6))
         self.p_printer, self.p_paper, self.p_sort = self._options(right, printers)
-        self.include = tk.BooleanVar(value=False)
-        ttk.Checkbutton(right, text="이지어드민 확인 전 송장도 뽑기\n(기록에 남습니다)", variable=self.include, command=self._count).pack(anchor="w", pady=(0, 8))
+        ttk.Label(right, text="③ 출력", font=(FONT, 13, "bold")).pack(anchor="w", pady=(24, 6))
         row = ttk.Frame(right)
-        row.pack(fill="x", pady=(0, 8))
-        ttk.Label(row, text="앞에서", font=(FONT, 10)).pack(side="left")
+        row.pack(fill="x", pady=(0, 6))
+        ttk.Label(row, text="앞에서", font=(FONT, 11)).pack(side="left")
         self.limit = tk.StringVar()
-        ttk.Entry(row, textvariable=self.limit, width=7, font=(FONT, 10), justify="right").pack(side="left", padx=6)
-        ttk.Label(row, text="건만 (비우면 전부)", font=(FONT, 10)).pack(side="left")
+        ttk.Entry(row, textvariable=self.limit, width=7, font=(FONT, 12), justify="right").pack(side="left", padx=6)
+        ttk.Label(row, text="건만 (비우면 전부)", font=(FONT, 11)).pack(side="left")
         self.limit.trace_add("write", lambda *a: self._count())
-        self.print_btn = ttk.Button(right, text="고른 묶음 출력", style="Ship.TButton", command=self.start_print)
+        self.include = tk.BooleanVar(value=False)
+        ttk.Checkbutton(right, text="이지어드민 확인 전 송장도 뽑기", variable=self.include, command=self._count, style="Ship.TCheckbutton").pack(anchor="w", pady=(0, 12))
+        self.p_text = tk.StringVar()
+        self.p_label = ttk.Label(right, textvariable=self.p_text, font=(FONT, 13, "bold"), wraplength=340)
+        self.p_label.pack(anchor="w", pady=(0, 12))
+        self.print_btn = Primary(right, "출력하기", self.start_print)
         self.print_btn.pack(fill="x")
-        row = ttk.Frame(right)
-        row.pack(fill="x", pady=8)
-        self.pause_btn = ttk.Button(row, text="일시정지", command=self.pause, state="disabled")
-        self.pause_btn.pack(side="left", expand=True, fill="x")
-        self.stop_btn = ttk.Button(row, text="중지", command=self.stop, state="disabled")
-        self.stop_btn.pack(side="left", expand=True, fill="x", padx=(8, 0))
-        self.bar = ttk.Progressbar(right, maximum=1)
-        self.bar.pack(fill="x")
-        self.p_text = tk.StringVar(value="왼쪽에서 묶음을 고르세요.")
-        self.p_label = ttk.Label(right, textvariable=self.p_text, font=(FONT, 10), wraplength=300)
-        self.p_label.pack(anchor="w", pady=8)
 
-        left = ttk.Frame(tab, padding=12)
+        left = ttk.Frame(tab, padding=16)
         left.pack(side="left", fill="both", expand=True)
         head = ttk.Frame(left)
-        head.pack(fill="x", pady=(0, 6))
-        ttk.Label(head, text=f"아직 안 뽑은 송장 (최근 {store.RECENT_DAYS}일)", font=(FONT, 12, "bold")).pack(side="left")
-        ttk.Button(head, text="모두 고르기", command=lambda: self.groups.selection_set(self.groups.get_children())).pack(side="right")
-        self.refresh_btn = ttk.Button(head, text="새로 고침", command=self.refresh)
+        head.pack(fill="x", pady=(0, 8))
+        ttk.Label(head, text="① 뽑을 묶음을 누르세요 (여러 개 가능)", font=(FONT, 13, "bold")).pack(side="left")
+        ttk.Button(head, text="모두 고르기", style="Ship.TButton", command=lambda: self.groups.selection_set(self.groups.get_children())).pack(side="right")
+        self.refresh_btn = ttk.Button(head, text="새로 고침", style="Ship.TButton", command=self.refresh)
         self.refresh_btn.pack(side="right", padx=8)
         self.cond = {k: tk.StringVar(value=ALL if k in CHOICES else "") for k in (*CHOICES, *TEXTS)}
         self.boxes, self.applied = {}, Filter()
-        for names in (tuple(CHOICES), tuple(TEXTS)):
-            bar = ttk.Frame(left)
-            bar.pack(fill="x", pady=(0, 6))
-            for n, name in enumerate(names):
-                cell = ttk.Frame(bar)
-                cell.grid(row=0, column=n, sticky="ew", padx=(0, 6))
-                bar.columnconfigure(n, weight=1, uniform="cond")
-                hint = f" ({TEXTS[name]})" if name in TEXTS else ""
-                ttk.Label(cell, text=name + hint, font=(FONT, 8)).pack(anchor="w")
-                if name in CHOICES:
-                    w = self.boxes[name] = ttk.Combobox(cell, textvariable=self.cond[name], values=[ALL], state="readonly", width=8, font=(FONT, 9))
-                    w.bind("<<ComboboxSelected>>", lambda e: self.apply_filter())
-                else:
-                    w = ttk.Entry(cell, textvariable=self.cond[name], width=8, font=(FONT, 9))
-                    w.bind("<Return>", lambda e: self.apply_filter())
-                w.pack(fill="x")
-        ttk.Button(head, text="조건 지우기", command=self.clear_filter).pack(side="right")
-        ttk.Button(head, text="조건 적용", command=self.apply_filter).pack(side="right", padx=8)
-        frame, self.groups = self._tree(left, [("동", 70, False), ("판매처", 200, True), ("구분", 60, False), *((s, 120, False) for s in STATES)], 6, "extended")
-        frame.pack(fill="both", expand=True)
+        bar = ttk.Frame(left)
+        bar.pack(fill="x", pady=(0, 8))
+        for name in MAIN_CONDITIONS:
+            ttk.Label(bar, text=name, font=(FONT, 11)).pack(side="left", padx=(0, 4))
+            self._condition(bar, name, 6 if name != "판매처" else 15).pack(side="left", padx=(0, 10))
+        self.more_btn = ttk.Button(bar, text="조건 더 보기 ▾", command=self.toggle_more)
+        self.more_btn.pack(side="left")
+        ttk.Button(bar, text="조건 지우기", command=self.clear_filter).pack(side="left", padx=8)
+        self.more = ttk.Frame(left)
+        names = [n for n in (*CHOICES, *TEXTS) if n not in MAIN_CONDITIONS]
+        for n, name in enumerate(names):
+            cell = ttk.Frame(self.more)
+            cell.grid(row=n // 3, column=n % 3, sticky="ew", padx=(0, 12), pady=(0, 6))
+            self.more.columnconfigure(n % 3, weight=1, uniform="cond")
+            ttk.Label(cell, text=name + (f" ({TEXTS[name]})" if name in TEXTS else ""), font=(FONT, 10)).pack(anchor="w")
+            self._condition(cell, name, 10).pack(fill="x")
+        ttk.Button(self.more, text="조건 적용", style="Ship.TButton", command=self.apply_filter).grid(row=len(names) // 3, column=len(names) % 3, sticky="ew")
+        self.cond_text = tk.StringVar()
+        ttk.Label(left, textvariable=self.cond_text, font=(FONT, 11), foreground=COLORS[WARN]).pack(side="bottom", anchor="w", pady=(8, 0))
+        self.group_box, self.groups = self._tree(left, [("선택", 46, False), ("동", 56, False), ("판매처", 120, True), ("구분", 56, False), ("뽑을 수 있음", 100, False),
+                                                        ("확인 전", 66, False), ("확인 필요", 76, False), ("막음", 54, False)], 8, "extended", "Big.Treeview")
+        self.group_box.pack(fill="both", expand=True)
         self.groups.bind("<<TreeviewSelect>>", lambda e: self._count())
-        self.odd_title = tk.StringVar()
-        ttk.Label(left, textvariable=self.odd_title, font=(FONT, 10, "bold")).pack(anchor="w", pady=(10, 4))
-        frame, self.odd = self._tree(left, [("상태", 90, False), ("송장번호", 130, False), ("동", 60, False), ("판매처", 140, False), ("이유", 260, True)], 5)
-        frame.pack(fill="both", expand=True)
-        row = ttk.Frame(left)
-        row.pack(fill="x", pady=(10, 4))
-        ttk.Label(row, text="최근 묶음 — 용지가 걸렸으면 골라서 이어 뽑기", font=(FONT, 10, "bold")).pack(side="left")
-        self.resume_btn = ttk.Button(row, text="이어 뽑기", command=self.start_resume)
-        self.resume_btn.pack(side="right")
-        self.last_no = ttk.Entry(row, width=8, font=(FONT, 10), justify="right")
-        self.last_no.pack(side="right", padx=6)
-        ttk.Label(row, text="마지막으로 제대로 나온 No.", font=(FONT, 10)).pack(side="right")
-        frame, self.jobs = self._tree(left, [("묶음", 60, False), ("시작", 110, False), ("상태", 100, False), ("전체", 60, False), ("보냄", 60, False),
-                                             ("불확실", 60, False), ("프린터", 160, True), ("용지", 70, False), ("사람", 80, False)], 5)
-        frame.pack(fill="both", expand=True)
+        self.groups.bind("<Button-1>", self._toggle_group)
         self.rows, self.shown, self.wms, self.job_of, self.group_of = [], [], {}, {}, {}
+
+    def _condition(self, parent, name, width):
+        if name in CHOICES:
+            w = self.boxes[name] = ttk.Combobox(parent, textvariable=self.cond[name], values=[ALL], state="readonly", width=width, font=(FONT, 11))
+            w.bind("<<ComboboxSelected>>", lambda e: self.apply_filter())
+        else:
+            w = ttk.Entry(parent, textvariable=self.cond[name], width=width, font=(FONT, 11))
+            w.bind("<Return>", lambda e: self.apply_filter())
+        return w
+
+    def toggle_more(self):
+        if self.more.winfo_manager():
+            self.more.pack_forget()
+            self.more_btn.configure(text="조건 더 보기 ▾")
+        else:
+            self.more.pack(fill="x", pady=(0, 8), before=self.group_box)
+            self.more_btn.configure(text="조건 접기 ▴")
+
+    def _toggle_group(self, event):
+        """누를 때마다 고르거나 푼다. Ctrl 키를 몰라도 여러 개를 고를 수 있다."""
+        row = self.groups.identify_row(event.y)
+        if row:
+            self.groups.selection_toggle(row)
+            return "break"
+
+    def _build_odd(self, tab):
+        box = ttk.Frame(tab, padding=16)
+        box.pack(fill="both", expand=True)
+        self.odd_title = tk.StringVar()
+        ttk.Label(box, textvariable=self.odd_title, font=(FONT, 13, "bold")).pack(anchor="w")
+        ttk.Label(box, text="'확인 필요'는 줄을 두 번 누르면 재출력 화면에서 한 건씩 뽑을 수 있습니다. '출력 막음'은 처음 출력을 할 수 없습니다.", font=(FONT, 11)).pack(anchor="w", pady=(4, 8))
+        frame, self.odd = self._tree(box, [("상태", 110, False), ("송장번호", 170, False), ("동", 80, False), ("판매처", 200, False), ("이유", 300, True)], 14, style="Big.Treeview")
+        frame.pack(fill="both", expand=True)
+        self.odd.bind("<Double-1>", self._open_odd)
+
+    def _open_odd(self, _event):
+        picked = self.odd.selection()
+        if picked:
+            self.tabs.select(3)
+            self.look_up(self.odd.set(picked[0], "송장번호"))
+
+    def _build_jobs(self, tab):
+        box = ttk.Frame(tab, padding=16)
+        box.pack(fill="both", expand=True)
+        ttk.Label(box, text="① 문제가 생긴 묶음을 누르세요", font=(FONT, 13, "bold")).pack(anchor="w", pady=(0, 8))
+        frame, self.jobs = self._tree(box, [("묶음", 70, False), ("시작", 130, False), ("상태", 120, False), ("전체", 80, False), ("보냄", 80, False),
+                                            ("불확실", 80, False), ("프린터", 200, True), ("용지", 90, False), ("사람", 110, False)], 9, style="Big.Treeview")
+        frame.pack(fill="both", expand=True)
+        ttk.Label(box, text="② 어떻게 할까요?  (No.는 라벨 오른쪽 아래 '출력 No.'입니다)", font=(FONT, 13, "bold")).pack(anchor="w", pady=(16, 8))
+        row = ttk.Frame(box)
+        row.pack(fill="x", pady=4)
+        ttk.Label(row, text="용지 걸림·끊김:  마지막으로 잘 나온 No.", font=(FONT, 12)).pack(side="left")
+        self.last_no = ttk.Entry(row, width=7, font=(FONT, 13), justify="right")
+        self.last_no.pack(side="left", padx=8)
+        ttk.Label(row, text="다음부터 끝까지", font=(FONT, 12)).pack(side="left")
+        self.resume_btn = ttk.Button(row, text="이어 뽑기", style="Ship.TButton", command=self.start_resume)
+        self.resume_btn.pack(side="left", padx=12)
+        row = ttk.Frame(box)
+        row.pack(fill="x", pady=4)
+        ttk.Label(row, text="흐림·오염:  No.", font=(FONT, 12)).pack(side="left")
+        self.from_no, self.to_no = (ttk.Entry(row, width=7, font=(FONT, 13), justify="right") for _ in range(2))
+        self.from_no.pack(side="left", padx=8)
+        ttk.Label(row, text="부터", font=(FONT, 12)).pack(side="left")
+        self.to_no.pack(side="left", padx=8)
+        ttk.Label(row, text="까지만", font=(FONT, 12)).pack(side="left")
+        ttk.Button(row, text="재출력 목록에 담기", style="Ship.TButton", command=self.pick_range).pack(side="left", padx=12)
+
+    def _picked_job(self):
+        picked = self.jobs.selection()
+        return self.job_of.get(picked[0]) if picked else None
+
+    def pick_range(self):
+        job, a, b = self._picked_job(), self.from_no.get().strip(), self.to_no.get().strip()
+        if not job or not (a.isdecimal() and b.isdecimal()) or not 1 <= int(a) <= int(b) <= len(job.plan):
+            self._say("묶음을 고르고, 다시 뽑을 No.의 시작과 끝을 넣으세요.", error=True)
+            return
+        self.tabs.select(3)
+        self.add_many(job.plan[int(a) - 1:int(b)])
 
     def refresh(self):
         self.refresh_btn.configure(state="disabled")
 
         def work(conn):
             with conn, conn.cursor() as cur:
-                rows = store.sort_for_print(store.unprinted(cur))
-                return rows, store.wms_states(cur, [s.waybill.tracking_no for s in rows]), store.recent_jobs(cur)
+                rows, boxes = store.sort_for_print(store.unprinted(cur)), ship_box.load(cur, self.box)
+                return boxes, rows, store.wms_states(cur, [s.waybill.tracking_no for s in rows]), store.recent_jobs(cur)
         self.task(work, self.show_groups, failed=lambda: self.refresh_btn.configure(state="normal"))
 
     @staticmethod
@@ -328,7 +515,12 @@ class Main:
         return s.dong, s.waybill.brand, "합포" if s.waybill.is_combined else "단품"
 
     def show_groups(self, got):
-        self.rows, self.wms, jobs = got
+        self.box, self.rows, self.wms, jobs = got
+        ready = sum(store.state_of(s, self.wms)[0] == READY for s in self.rows)
+        self._badge(1, ready)
+        self._badge(4, sum(store.state_of(s, self.wms)[0] in (CHECK, STOP) for s in self.rows))
+        self._badge(2, sum(j.status == "stopped" and sent < len(j.plan) for j, sent, _ in jobs))
+        self._badge(6, self.box_page.show())
         self.refresh_btn.configure(state="disabled" if self.control else "normal")
         self.jobs.delete(*self.jobs.get_children())
         self.job_of = {self.jobs.insert("", "end", values=(j.id, f"{j.started_at.astimezone():%m-%d %H:%M}", JOB_STATES[j.status], f"{len(j.plan):,}",
@@ -360,10 +552,11 @@ class Main:
                 odd += 1
                 if odd <= ODD_ROWS:
                     self.odd.insert("", "end", values=(state, s.waybill.tracking_no, s.dong, s.waybill.brand, why))
-        self.odd_title.set(f"자동 출력에서 뺀 송장 {odd:,}건 — '확인 필요'는 확인한 뒤 재출력 화면에서 한 건씩 뽑습니다"
+        self.cond_text.set(f"적용한 조건: {self.applied}" if self.applied and self.applied.values else "")
+        self.odd_title.set(f"자동 출력에서 빠진 송장 {odd:,}건"
                            + (f" (앞 {ODD_ROWS}건만 표시)" if odd > ODD_ROWS else ""))
         for key, c in counts.items():
-            iid = self.groups.insert("", "end", values=(key[0] or "미등록", *key[1:], *(f"{c[s]:,}" for s in STATES)))
+            iid = self.groups.insert("", "end", values=("☐", key[0] or "미등록", *key[1:], *(f"{c[s]:,}" for s in STATES)))
             self.group_of[iid] = (key, c)
         self._count()
         if error and not self.control:
@@ -378,7 +571,10 @@ class Main:
         return int(text)
 
     def _count(self):
-        picked = [self.group_of[i][1] for i in self.groups.selection() if i in self.group_of]
+        on = set(self.groups.selection())
+        for i in self.group_of:
+            self.groups.set(i, "선택", "☑" if i in on else "☐")
+        picked = [self.group_of[i][1] for i in on if i in self.group_of]
         n, w = sum(c[READY] for c in picked), sum(c[WAITING] for c in picked)
         n += w if self.include.get() else 0
         try:
@@ -386,9 +582,15 @@ class Main:
         except StoreError as e:
             self._print_say(str(e), error=True)
             return
-        if not self.control:
+        if self.control:
+            return
+        if not self.group_of:
+            self._print_say("조건에 맞는 송장이 없습니다." if self.rows else "뽑을 송장이 없습니다. '파일 넣기'에서 파일을 저장하세요.")
+        elif picked and not n and not w:
+            self._print_say("고른 묶음은 지금 뽑을 수 없습니다. 이유는 '확인할 송장' 화면에 있습니다.", error=True)
+        else:
             self._print_say(f"뽑을 송장 {n:,}건" + (f" 중 앞에서 {limit:,}건" if limit and limit < n else "") + (f" · 확인 전 {w:,}건" + (" 포함" if self.include.get() else " 제외") if w else "")
-                            if picked else "왼쪽에서 묶음을 고르세요.")
+                            if picked else "왼쪽에서 묶음을 누르세요.")
 
     def _print_say(self, text, error=False):
         self.p_text.set(text)
@@ -406,7 +608,7 @@ class Main:
             return
 
         def work(_conn):
-            dpi, send = open_sender(printer, paper)
+            dpi, send = self._sender(printer, paper)
             send([render_separator("시험", paper, "용지 확인용", dpi, FORMATS[paper])], "송장 용지 확인")
 
         def done(_):
@@ -424,31 +626,36 @@ class Main:
         self.control = Control() if on else None
         for b in (self.print_btn, self.resume_btn, self.refresh_btn):
             b.configure(state="disabled" if on else "normal")
+        self.run_text.set("준비하는 중" if on else "출력 대기")
+        self.bar.configure(value=0)
+        self._show_list()
         for b in (self.pause_btn, self.stop_btn):
             b.configure(state="normal" if on else "disabled")
         self.pause_btn.configure(text="일시정지")
 
     def _progress(self, done, total):
-        self.q.put((lambda v: (self.bar.configure(maximum=max(1, v[1]), value=v[0]), self._print_say(f"프린터로 보내는 중: {v[0]:,} / {v[1]:,}")), (done, total), self.screen))
+        self.q.put((lambda v: (self.bar.configure(maximum=max(1, v[1]), value=v[0]), self.run_text.set(f"보내는 중 {v[0]:,} / {v[1]:,}")), (done, total), self.screen))
 
-    def _run(self, work):
+    def _run(self, printer, work, after=lambda r: None):
         """출력 스레드 시작. work(conn, control)이 (묶음 번호, 결과)를 돌려준다."""
         self._set_printing(True)
         control = self.control
+        control.backlog = lambda: ship_print.queued(printer)
 
         def done(got):
             job_id, r = got
             self._set_printing(False)
+            after(r)
             text = f"묶음 {job_id}: 송장 {r.sent:,}건, 종이 {r.sheets:,}장을 프린터로 보냈습니다." + ("" if r.finished else " (중지함)")
             if r.skipped:
                 text += f"\n보내지 않은 송장 {len(r.skipped):,}건:" + "".join(f"\n{no} {why}" for no, why in r.skipped[:5]) + ("\n…" if len(r.skipped) > 5 else "")
-            self._print_say(text, error=bool(r.skipped))
+            self._say(text, error=bool(r.skipped))
             self.refresh()
 
         def failed():
             self._set_printing(False)
             self.refresh()
-        self.task(lambda conn: work(conn, control), done, self._print_say, failed)
+        self.task(lambda conn: work(conn, control), done, self._say, failed)
 
     def start_print(self):
         keys = {self.group_of[i][0] for i in self.groups.selection() if i in self.group_of}
@@ -479,84 +686,201 @@ class Main:
 
         def proceed():
             def work(conn, control):
-                dpi, send = open_sender(printer, paper)
+                dpi, send = self._sender(printer, paper)
                 state = store.current_states(conn, [s.waybill.tracking_no for s in rows])      # 화면을 띄운 뒤 바뀐 것을 뺀다
                 plan = [s.waybill.tracking_no for s in rows if state[s.waybill.tracking_no][0] in allow][:limit]
                 if not plan:
                     raise StoreError("고른 묶음에 지금 뽑을 수 있는 송장이 없습니다.")
                 with conn, conn.cursor() as cur:
                     job_id = store.create_job(cur, plan, printer, paper, item_sort, self.pc, actor)
-                return job_id, run_job(conn, job_id, actor, dpi, send, control, self._progress, allow=allow, check=session.verify)
-            self._run(work)
+                return job_id, run_job(conn, job_id, actor, dpi, send, control, self._progress, allow=allow, check=session.verify, boxes=self.box)
+            self._run(printer, work)
         self._paper_ready(printer, paper, proceed, self._print_say)
 
     def start_resume(self):
-        picked = self.jobs.selection()
-        job = self.job_of.get(picked[0]) if picked else None
+        job = self._picked_job()
         text = self.last_no.get().strip()
         if not job or not text.isdigit() or int(text) > len(job.plan):
-            self._print_say("아래에서 묶음을 고르고, 마지막으로 제대로 나온 No.를 넣으세요. 하나도 안 나왔으면 0입니다.", error=True)
+            self._say("묶음을 고르고, 마지막으로 제대로 나온 No.를 넣으세요. 하나도 안 나왔으면 0입니다.", error=True)
             return
         after, session = int(text), self.session
         if after == len(job.plan):
-            self._print_say("이 묶음의 마지막 번호입니다. 더 뽑을 것이 없습니다.")
+            self._say("이 묶음의 마지막 번호입니다. 더 뽑을 것이 없습니다.")
             return
         if not messagebox.askokcancel("이어 뽑기", f"묶음 {job.id}의 No.{after + 1}부터 {len(job.plan)}까지 {len(job.plan) - after:,}건을\n'{job.printer}'({job.paper})로 뽑습니다.\n"
                                       f"No.{after + 1} 뒤로 이미 나온 라벨이 있으면 버려 주세요.", parent=self.root):
             return
 
         def work(conn, control):
-            dpi, send = open_sender(job.printer, job.paper)
-            return job.id, run_job(conn, job.id, session.name, dpi, send, control, self._progress, after=after, check=session.verify)
-        self._run(work)
+            dpi, send = self._sender(job.printer, job.paper)
+            return job.id, run_job(conn, job.id, session.name, dpi, send, control, self._progress, after=after, check=session.verify, boxes=self.box)
+        self._run(job.printer, work)
 
     def pause(self):
         if self.control.go.is_set():
             self.control.go.clear()
             self.pause_btn.configure(text="계속")
-            self._print_say("지금 보내는 200장까지만 보내고 기다립니다.")
+            self._say("이미 보낸 라벨(최대 400장쯤)까지 나오고 기다립니다.")
         else:
             self.control.go.set()
             self.pause_btn.configure(text="일시정지")
 
     def stop(self):
         self.control.stop()
-        self._print_say("지금 보내는 200장까지만 보내고 멈춥니다.")
+        self._say("이미 보낸 라벨(최대 400장쯤)까지 나오고 멈춥니다.")
 
     # ── 재출력 화면 ──
     def _build_reprint(self, tab, printers):
-        right = ttk.Frame(tab, padding=12, width=330)
+        right = ttk.Frame(tab, padding=16, width=380)
         right.pack(side="right", fill="y")
         right.pack_propagate(False)
-        self.r_printer, self.r_paper, self.r_sort = self._options(right, printers)
-        ttk.Label(right, text="재출력 사유 (꼭 골라야 합니다)", font=(FONT, 10, "bold")).pack(anchor="w", pady=(4, 2))
+        ttk.Label(right, text="② 재출력 사유", font=(FONT, 13, "bold")).pack(anchor="w", pady=(0, 6))
         self.reason = tk.StringVar()
-        self.reason_btns = []
         for name, counted in self.reasons:
-            b = ttk.Radiobutton(right, text=name + ("" if counted else "  (횟수에 안 셈)"), value=name, variable=self.reason, state="disabled")
-            b.pack(anchor="w")
-            self.reason_btns.append(b)
-        self.one_btn = ttk.Button(right, text="출력", style="Ship.TButton", command=self.start_one, state="disabled")
-        self.one_btn.pack(fill="x", pady=(10, 0))
+            ttk.Radiobutton(right, text=name + ("" if counted else "  (횟수에 안 셈)"), value=name, variable=self.reason, style="Ship.TRadiobutton").pack(anchor="w", pady=1)
+        ttk.Label(right, text="③ 프린터와 용지", font=(FONT, 13, "bold")).pack(anchor="w", pady=(12, 4))
+        self.r_printer, self.r_paper, self.r_sort = self._options(right, printers)
+        ttk.Label(right, text="④ 박스 (바꿀 때만 고르세요)", font=(FONT, 13, "bold")).pack(anchor="w", pady=(12, 4))
+        self.r_box = tk.StringVar()
+        self.r_boxes = ttk.Combobox(right, textvariable=self.r_box, state="disabled", font=(FONT, 12), height=20)
+        self.r_boxes.pack(fill="x")
+        self.many_btn = Primary(right, "목록 한꺼번에 재출력", self.start_many, state="disabled")
+        self.many_btn.pack(fill="x", pady=(14, 8))
+        self.one_btn = ttk.Button(right, text="이 송장만 출력", style="Ship.TButton", command=self.start_one, state="disabled")
+        self.one_btn.pack(fill="x")
         self.exclude_btn = ttk.Button(right, text="기록 제외", command=self.toggle_exclude, state="disabled")
         if self.leader:
-            self.exclude_btn.pack(fill="x", pady=(24, 0))
+            self.exclude_btn.pack(side="bottom", fill="x")
 
-        left = ttk.Frame(tab, padding=12)
+        left = ttk.Frame(tab, padding=16)
         left.pack(side="left", fill="both", expand=True)
-        ttk.Label(left, text="송장번호를 스캔하세요", font=(FONT, 12, "bold")).pack(anchor="w")
-        self.scan = ttk.Entry(left, font=(FONT, 16), width=22)
-        self.scan.pack(anchor="w", pady=8)
+        head = ttk.Frame(left)
+        head.pack(fill="x")
+        ttk.Label(head, text="① 송장을 스캔하세요 (이어서 스캔하면 목록에 쌓입니다)", font=(FONT, 13, "bold")).pack(side="left")
+        row = ttk.Frame(left)
+        row.pack(fill="x", pady=8)
+        self.scan = ttk.Entry(row, font=(FONT, 16), width=20)
+        self.scan.pack(side="left")
         self.scan.bind("<Return>", lambda e: self.look_up())
+        ttk.Button(row, text="여러 번호 붙여넣기", style="Ship.TButton", command=self.paste).pack(side="left", padx=8)
+        ttk.Button(row, text="목록 비우기", command=lambda: self.drop_rows(list(self.r_rows))).pack(side="right")
+        ttk.Button(row, text="고른 것 빼기", command=lambda: self.drop_rows(self.r_list.selection())).pack(side="right", padx=8)
+        frame, self.r_list = self._tree(left, [("송장번호", 150, False), ("동", 56, False), ("판매처", 120, True), ("재출력", 60, False), ("뽑는 방법", 200, True)], 6, "extended", "Big.Treeview")
+        frame.pack(fill="both", expand=True)
+        self.r_list.tag_configure("single", foreground=COLORS[WARN])
+        self.r_list.bind("<<TreeviewSelect>>", self._pick_row)
         self.one_text = tk.StringVar()
-        self.one_label = ttk.Label(left, textvariable=self.one_text, font=(FONT, 11), wraplength=760, justify="left")
-        self.one_label.pack(anchor="w", pady=(0, 8))
-        frame, self.one_items = self._tree(left, [("로케이션", 130, False), ("상품명", 380, True), ("수량", 60, False)], 9)
+        self.one_label = ttk.Label(left, textvariable=self.one_text, font=(FONT, 11), wraplength=560, justify="left")
+        self.one_label.pack(anchor="w", pady=8)
+        frame, self.one_items = self._tree(left, [("로케이션", 130, False), ("상품명", 380, True), ("수량", 60, False)], 4)
         frame.pack(fill="both", expand=True)
-        ttk.Label(left, text="지난 출력", font=(FONT, 10, "bold")).pack(anchor="w", pady=(10, 4))
-        frame, self.one_history = self._tree(left, [("시각", 130, False), ("종류", 80, False), ("사유", 160, True), ("횟수", 60, False), ("상태", 80, False), ("사람", 90, False), ("PC", 110, False)], 6)
-        frame.pack(fill="both", expand=True)
+        frame, self.one_history = self._tree(left, [("지난 출력", 120, False), ("종류", 60, False), ("사유", 110, True), ("횟수", 44, False), ("상태", 60, False), ("사람", 80, False), ("PC", 90, False)], 3)
+        frame.pack(fill="both", expand=True, pady=(8, 0))
         self.one, self.asked = None, 0
+        self.r_rows: dict[str, tuple] = {}                     # 송장번호 → (동, 판매처, 상태, 이유, 지난 출력 수, 재출력 횟수, 제외)
+
+    # ── 여러 건 목록 ──
+    @staticmethod
+    def _together(row) -> bool:
+        """한꺼번에 재출력해도 되는가: 뽑은 적 있고, 배송 처리·취소·보류가 아님."""
+        return row[2] in (READY, WAITING) and row[4] > 0
+
+    def _show_list(self):
+        for no, row in self.r_rows.items():
+            how = "같이 재출력" if self._together(row) else f"한 건씩: {row[3]}" if row[2] in (CHECK, STOP) else "한 건씩: 아직 안 뽑음"
+            values, tags = (no, row[0] or "미등록", row[1], f"{row[5]}회", how), () if self._together(row) else ("single",)
+            if self.r_list.exists(no):
+                self.r_list.item(no, values=values, tags=tags)
+            else:
+                self.r_list.insert("", "end", iid=no, values=values, tags=tags)
+        n = sum(self._together(r) for r in self.r_rows.values())
+        self.many_btn.configure(text=f"목록 {n:,}건 한꺼번에 재출력" if n else "목록 한꺼번에 재출력", state="normal" if n and not self.control else "disabled")
+
+    def drop_rows(self, numbers):
+        for no in list(numbers):
+            self.r_rows.pop(no, None)
+            if self.r_list.exists(no):
+                self.r_list.delete(no)
+        if self.one and self.one[0].waybill.tracking_no not in self.r_rows:
+            self._clear_one()
+            self._one_say("")
+        self._show_list()
+        self.scan.focus_set()
+
+    def _pick_row(self, _event):
+        picked = self.r_list.selection()
+        if len(picked) == 1 and not (self.one and self.one[0].waybill.tracking_no == picked[0]):
+            self.look_up(picked[0])
+
+    def paste(self):
+        win = tk.Toplevel(self.root)
+        win.title("여러 번호 붙여넣기")
+        win.transient(self.root)
+        ttk.Label(win, text="송장번호를 붙여넣으세요. 엑셀에서 복사한 것도 됩니다.", font=(FONT, 11), padding=12).pack(anchor="w")
+        box = tk.Text(win, width=40, height=14, font=(FONT, 11))
+        box.pack(padx=12)
+
+        def ok():
+            text = box.get("1.0", "end")
+            win.destroy()
+            self.add_text(text)
+        ttk.Button(win, text="목록에 담기", style="Ship.TButton", command=ok).pack(pady=12)
+        box.focus_set()
+
+    def add_text(self, text):
+        numbers = re.findall(r"K\d{13}(?!\d)", text.upper())
+        if numbers:
+            self.add_many(numbers)
+        else:
+            self._say("붙여넣은 글에서 송장번호(K와 숫자 13자리)를 찾지 못했습니다.", error=True)
+
+    def add_many(self, numbers):
+        numbers = [no for no in dict.fromkeys(numbers) if no not in self.r_rows]
+        if len(self.r_rows) + len(numbers) > LIST_MAX:
+            self._say(f"목록에는 {LIST_MAX}건까지 담을 수 있습니다. 담지 않았습니다.", error=True)
+            return
+
+        def work(conn):
+            states = store.current_states(conn, numbers)
+            with conn, conn.cursor() as cur:
+                saved, counts = store.load_saved(cur, numbers), store.print_counts(cur, numbers)
+            return {no: (saved[no].dong, saved[no].waybill.brand, *states[no], *counts.get(no, (0, 0)), saved[no].excluded) for no in numbers if no in saved}
+
+        def done(rows):
+            self.r_rows.update(rows)
+            self._show_list()
+            lost = [no for no in numbers if no not in rows]
+            self._say(f"목록에 {len(rows):,}건을 담았습니다." + (f" 저장된 적 없는 번호 {len(lost):,}건은 뺐습니다: {', '.join(lost[:5])}" if lost else ""), error=bool(lost))
+        self.task(work, done)
+
+    def start_many(self):
+        numbers = [no for no, row in self.r_rows.items() if self._together(row)]
+        reason, printer, paper, item_sort, session = self.reason.get(), self.r_printer.get(), self.r_paper.get(), self._sort_key(self.r_sort), self.session
+        if not reason:
+            messagebox.showwarning("재출력 사유", "재출력 사유를 골라 주세요.", parent=self.root)
+            return
+        if not printer or not numbers:
+            self._say("프린터를 고르세요." if numbers else "한꺼번에 뽑을 송장이 없습니다.", error=True)
+            return
+        left = len(self.r_rows) - len(numbers)
+        if not messagebox.askokcancel("한꺼번에 재출력", f"송장 {len(numbers):,}건을 '{printer}'({paper})로 재출력합니다.\n사유: {reason}"
+                                      + (f"\n\n한 건씩 확인할 {left:,}건은 목록에 남깁니다." if left else "") + "\n\n먼저 나온 라벨은 버려 주세요.", parent=self.root):
+            return
+
+        def after(r):
+            skipped = {no for no, _ in r.skipped}
+            self.reason.set("")
+            if r.finished:
+                self.drop_rows([no for no in numbers if no not in skipped])
+
+        def proceed():
+            def work(conn, control):
+                dpi, send = self._sender(printer, paper)
+                return print_many(conn, numbers, reason, printer, paper, item_sort, self.pc, session.name, dpi, send, control, self._progress, session.verify, boxes=self.box)
+            self._run(printer, work, after)
+        self._paper_ready(printer, paper, proceed, self._say)
+
+    # ── 한 건 ──
 
     def _one_say(self, text, error=False):
         self.one_text.set(text)
@@ -564,8 +888,9 @@ class Main:
 
     def _clear_one(self):
         self.one = None
-        self.reason.set("")
-        for b in (*self.reason_btns, self.one_btn, self.exclude_btn):
+        self.r_box.set("")
+        self.r_boxes.configure(state="disabled")
+        for b in (self.one_btn, self.exclude_btn):
             b.configure(state="disabled")
         for tree in (self.one_items, self.one_history):
             tree.delete(*tree.get_children())
@@ -576,6 +901,9 @@ class Main:
         self._clear_one()
         if not no:
             return
+        if not re.fullmatch(r"K\d{13}", no):                    # 주문번호·장바구니번호로 찾기
+            self.search(no)
+            return
         self.asked += 1                                        # 연달아 스캔하면 마지막 것만 화면에 보인다
         mine = self.asked
 
@@ -585,9 +913,24 @@ class Main:
                 if not saved:
                     raise StoreError(f"{no}: 저장된 송장이 아닙니다. 파일을 먼저 저장하거나 번호를 확인하세요.")
                 saved.superseded = bool(store.superseded(cur, [no]))
+                self.box = ship_box.load(cur, self.box)
                 return saved, store.state_of(saved, store.wms_states(cur, [no])), store.history(cur, no)
         self.task(work, lambda got: self.show_one(got) if mine == self.asked else None,
                   lambda *a, **k: self._one_say(*a, **k) if mine == self.asked else None)
+
+    def search(self, text):
+        def work(conn):
+            with conn, conn.cursor() as cur:
+                return store.find(cur, text)
+
+        def done(numbers):
+            if len(numbers) == 1:
+                self.look_up(numbers[0])
+            elif numbers:
+                self.add_many(numbers)
+            else:
+                self._one_say(f"{text}: 저장된 송장·주문·장바구니 번호가 아닙니다.", error=True)
+        self.task(work, done, self._one_say)
 
     def show_one(self, got):
         self._clear_one()
@@ -601,18 +944,33 @@ class Main:
         text = f"{w.tracking_no}   {s.dong or '동 미등록'} · {w.brand} · {'합포' if w.is_combined else '단품'} · 주문 {', '.join(w.orders[:3])}\n"
         text += f"재출력 {counted}회" if logs else "아직 뽑지 않은 송장입니다. 사유 없이 처음 출력합니다."
         text += "" if state == READY else f"\n{state}: {why}"
+        if self.box.ready:
+            pick = self.box.pick(ship_box.key_of(w.items))
+            text += f"\n박스: {pick.label}" + (f" ({pick.why})" if pick.why else "")
+            self.r_boxes.configure(state="readonly", values=self.box.names)
+            self.r_box.set(pick.name)
         self._one_say(text, error=state in (CHECK, STOP))
-        for b in self.reason_btns if logs else ():
-            b.configure(state="normal")
+        self.r_rows[w.tracking_no] = (s.dong, w.brand, state, why, len(logs), counted, s.excluded)
+        self._show_list()
+        self.r_list.selection_set(w.tracking_no)
+        self.r_list.see(w.tracking_no)
         self.exclude_btn.configure(state="normal", text="제외 되돌리기" if s.excluded else "기록 제외")
         if not s.excluded and (logs or state != STOP):           # 막힌 송장의 처음 출력은 여기서도 안 된다
-            self.one_btn.configure(state="normal", text="재출력" if logs else "처음 출력")
+            self.one_btn.configure(state="normal", text="이 송장만 재출력" if logs else "이 송장 처음 출력")
 
     def start_one(self):
         s, (state, why), logs = self.one
-        no, reason, actor = s.waybill.tracking_no, self.reason.get() or None, self.session.name
+        no, reason, actor = s.waybill.tracking_no, (self.reason.get() or None) if logs else None, self.session.name
         if logs and not reason:
             messagebox.showwarning("재출력 사유", "재출력 사유를 골라 주세요.", parent=self.root)
+            return
+        pick, key, new_box = self.box.pick(ship_box.key_of(s.waybill.items)), ship_box.key_of(s.waybill.items), self.r_box.get()
+        if new_box == pick.name or not key:
+            new_box = ""
+        if reason == "박스 변경" and self.box.ready and not new_box:
+            messagebox.showwarning("박스 변경", "④에서 바꿀 박스를 골라 주세요.", parent=self.root)
+            return
+        if new_box and not messagebox.askyesno("박스 바꾸기", f"박스를 {pick.name or '모름'} → {new_box}(으)로 바꿉니다.\n다음부터 같은 상품·수량의 송장에도 {new_box}(이)가 찍힙니다.", parent=self.root):
             return
         if state in (CHECK, STOP) and not messagebox.askyesno("확인", f"{state}: {why}\n\n그래도 뽑을까요?", parent=self.root, default="no"):
             return
@@ -622,13 +980,16 @@ class Main:
             self.one_btn.configure(state="disabled")
 
             def work(conn):
-                dpi, send = open_sender(printer, paper)
+                dpi, send = self._sender(printer, paper)
                 if store.current_states(conn, [no])[no] != (state, why):
                     raise StoreError(f"{no}: 조회한 뒤 상태가 바뀌었습니다. 다시 스캔해 주세요.")
-                return print_one(conn, no, reason, printer, paper, item_sort, self.pc, actor, dpi, send, unconfirmed=state != READY)
+                if new_box:
+                    ship_box.set_combo(conn, key, new_box, actor)
+                return print_one(conn, no, reason, printer, paper, item_sort, self.pc, actor, dpi, send, unconfirmed=state != READY, boxes=self.box)
 
             def done(sheets):
                 self._say(f"{no}: {sheets}장을 프린터로 보냈습니다.")
+                self.reason.set("")
                 if self.one and self.one[0] is s:             # 그사이 다른 송장을 스캔했으면 그대로 둔다
                     self.look_up(no)
                 self.scan.focus_set()
@@ -674,7 +1035,7 @@ class Main:
         if self.session:
             session, self.session = self.session, None
             self.root.withdraw()
-            self.task(lambda conn: ship_auth.logout(conn, session), lambda _: self.root.destroy(), lambda *a, **k: None, self.root.destroy)
+            self.task(lambda conn: self._logout(conn, session), lambda _: self.root.destroy(), lambda *a, **k: None, self.root.destroy)
         else:
             self.root.destroy()
 
