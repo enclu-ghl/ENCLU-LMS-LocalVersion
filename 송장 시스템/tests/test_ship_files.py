@@ -5,7 +5,7 @@ from pathlib import Path
 from ship_check import channel_key, check, gift_summary, resolve_channels, to_label
 from ship_files import FileError, load, split_pack, tidy
 from ship_render import render
-from tests.fake_files import (KSE_HEADER, ORDER_HEADER, SECRET, kse_row, order_row, save_html_xls,
+from tests.fake_files import (KSE_HEADER, ORDER_HEADER, FAKE_PERSON, kse_row, order_row, save_html_xls,
                               save_xlsx)
 
 
@@ -94,7 +94,7 @@ class LoadTest(FileCase):
 
     def test_personal_data_dropped(self):
         got = load([self.kse(kse_row(1)), self.orders(order_row())])
-        self.assertNotIn(SECRET, repr(got))
+        self.assertNotIn(FAKE_PERSON, repr(got))
 
     def test_bad_files(self):
         broken = self.dir / "b.xlsx"

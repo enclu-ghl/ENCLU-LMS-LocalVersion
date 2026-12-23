@@ -4,14 +4,14 @@ from openpyxl import load_workbook
 
 from ship_files import FileError
 from ship_upload import HEADER, make_upload
-from tests.fake_files import SECRET, save_xlsx
+from tests.fake_files import FAKE_PERSON, save_xlsx
 from tests.test_ship_files import FileCase
 
 
 def row(n, tracking="K0000000000001", mgmt="0000001", market="샘플마켓"):
     r = dict.fromkeys(HEADER, None)
     r.update({"번호": n, "등록일": "20270115", "접수번호": tracking, "판매마켓": market, "주문번호": "0012",
-              "판매자코드": mgmt, "받는사람": SECRET, "받는사람전화": "0900000000", "금액": "10.00"})
+              "판매자코드": mgmt, "받는사람": FAKE_PERSON, "받는사람전화": "0900000000", "금액": "10.00"})
     return [r[h] for h in HEADER]
 
 
@@ -45,7 +45,7 @@ class UploadTest(FileCase):
             with self.subTest(word=word), self.assertRaises(FileError) as e:
                 make_upload(path)
             self.assertIn(word, str(e.exception))
-            self.assertNotIn(SECRET, str(e.exception))
+            self.assertNotIn(FAKE_PERSON, str(e.exception))
             self.assertEqual(len(list(self.dir.iterdir())), before)        # 실패하면 파일을 남기지 않는다
 
     def test_warnings(self):

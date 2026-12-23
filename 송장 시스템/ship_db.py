@@ -1,7 +1,7 @@
 """판매처별 동 읽기와 사람이 정한 판매처 기억하기 (AX-20261029-01 2단계).
 
-운영 DB는 송장 프로그램 전용 계정으로 판매처·동 두 열만 읽는다. 접속 정보는 이 폴더의 .env에만 둔다.
-허브는 여러 프로그램이 환경변수를 같이 쓰므로 DATABASE_URL이 아닌 전용 이름을 쓴다.
+웹앱과 같은 DB 연결을 쓴다(사용자 결정, 2026-12-23). 접속 정보를 복사해 두지 않고 웹앱의 .env를 그대로 읽는다.
+웹 계정은 쓰기도 되므로 여기서는 항상 읽기 전용으로 연결한다.
 """
 from __future__ import annotations
 
@@ -10,7 +10,8 @@ import os
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ENV_NAME = "SHIP_DATABASE_URL"
+ENV_NAME = "DATABASE_URL"
+ENV_FILES = (HERE / ".env", HERE.parent / "웹으로 진행 중인 건" / ".env")      # 앞의 것이 우선
 CHOICES = HERE / "ship_channels.json"          # PC마다 따로, 커밋하지 않음
 
 
@@ -22,7 +23,7 @@ def database_url() -> str:
     if os.environ.get(ENV_NAME):
         return os.environ[ENV_NAME]
     from dotenv import dotenv_values
-    return dotenv_values(HERE / ".env").get(ENV_NAME) or ""
+    return next((v for f in ENV_FILES if (v := dotenv_values(f).get(ENV_NAME))), "")
 
 
 def load_dongs(url: str | None = None) -> dict[str, str]:

@@ -6,7 +6,7 @@ KSE_HEADER = ["", "마켓", "접수번호", "주문번호", "장바구니번호"
               "상품명(Pick&Packing)", "받는사람", "받는사람전화", "주소", "RegionName", "item type"]
 ORDER_HEADER = ["배송상태", "주문번호", "장바구니번호", "택배사", "상품명", "수량", "수취인명", "주소", "규격번호",
                 "관리번호", "규격번호"]
-SECRET = "비밀이름"
+FAKE_PERSON = "비밀이름"
 
 
 def kse_row(n, tracking="K0000000000001", order="0000000001", cart="000000001", pack="[A-01] 가짜 크림(1)",
@@ -15,14 +15,14 @@ def kse_row(n, tracking="K0000000000001", order="0000000001", cart="000000001", 
     row.update({"": str(n), "마켓": "gift" if kind == "gift" else "샘플마켓", "접수번호": tracking, "주문번호": order,
                 "장바구니번호": cart, "배송타입": "KSE Light", "상태": "입고대기",
                 "API별칭": "" if kind == "gift" else alias, "옵션코드": codes, "수량": "1",
-                "상품명(Pick&Packing)": pack, "받는사람": SECRET, "받는사람전화": SECRET, "주소": SECRET,
+                "상품명(Pick&Packing)": pack, "받는사람": FAKE_PERSON, "받는사람전화": FAKE_PERSON, "주소": FAKE_PERSON,
                 "RegionName": "East Japan", "item type": kind})
     row.update(over)
     return [row[h] for h in KSE_HEADER]
 
 
 def order_row(order="0000000001", cart="000000001", carrier="KSE Light", mgmt="0000001"):
-    return ["발주확인", order, cart, carrier, "가짜", "1", SECRET, SECRET, "", mgmt, ""]
+    return ["발주확인", order, cart, carrier, "가짜", "1", FAKE_PERSON, FAKE_PERSON, "", mgmt, ""]
 
 
 def save_xlsx(path, header, rows):

@@ -316,7 +316,7 @@ class App:
         if result.orders_checked:
             n = len(result.missing_orders)
             self.tabs.tab(self.missing_tab, text=f"KSE에 빠진 주문 ({n:,})")
-            self.missing_note.set("이지어드민 원본에는 있는데 KSE 파일에 없는 주문입니다. 취소된 주문인지 확인하세요."
+            self.missing_note.set("이지어드민 원본에는 있는데 KSE 파일에 없는 주문입니다. 보류나 취소된 주문인지 확인하세요."
                                   if n else "빠진 주문이 없습니다.")
         else:
             self.missing_note.set("이지어드민 원본을 넣지 않아 확인하지 못했습니다.")
