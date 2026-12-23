@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Iterable, Iterator
@@ -28,6 +29,9 @@ CELL_PAD_MM = 0.6
 LINE_SPACING = 1.25
 HEADER_MIN_MM = 22.0       # 바코드 오른쪽 배송·주문·브랜드 자리의 최소 폭
 GIFT_MARK = "[사은품] "
+NAME_MAX_LINES = 6         # 이보다 긴 이름만 가운데를 줄인다 (실측 최대 55자는 모두 들어감)
+NAME_TAIL_CHARS = 20
+_WORD = re.compile(r"[0-9A-Za-z.]")
 
 
 @dataclass(frozen=True)
@@ -55,7 +59,7 @@ FORMATS = {f.key: f for f in (
 class Page:
     index: int
     count: int
-    rows: tuple[tuple[LabelItem, tuple[str, ...]], ...]     # (상품, 상품명 1~2줄)
+    rows: tuple[tuple[LabelItem, tuple[str, ...]], ...]     # (상품, 상품명 줄들)
 
 
 def mm_px(mm: float, dpi: int) -> int:
@@ -76,22 +80,42 @@ def _clean(text: object) -> str:
     return " ".join(str(text).split())
 
 
-def fit_name(name: str, font, max_px: int, max_lines: int = 2) -> tuple[str, ...]:
-    """글자 단위로 줄을 바꾸고, 마지막 줄도 넘치면 …로 줄인다."""
-    rest = _clean(name) or "상품명 없음"
+def _wrap(text: str, font, max_px: int) -> list[str]:
+    """글자 단위로 줄을 바꾼다. 영문·숫자 묶음(100ml)은 한 줄에 들어가면 나누지 않는다."""
     lines: list[str] = []
-    while rest:
-        cut = len(rest)
-        while cut > 1 and font.getlength(rest[:cut]) > max_px:
+    while text:
+        cut = len(text)
+        while cut > 1 and font.getlength(text[:cut]) > max_px:
             cut -= 1
-        if len(lines) == max_lines - 1 and cut < len(rest):
-            while cut > 0 and font.getlength(rest[:cut].rstrip() + "…") > max_px:
-                cut -= 1
-            lines.append(rest[:cut].rstrip() + "…")
+        if cut < len(text) and _WORD.match(text[cut]):
+            start = cut
+            while start > 0 and _WORD.match(text[start - 1]):
+                start -= 1
+            cut = start or cut
+        lines.append(text[:cut].rstrip())
+        text = text[cut:].lstrip()
+    return lines
+
+
+def fit_name(name: str, font, max_px: int) -> tuple[str, ...]:
+    """이름 전체를 찍는다. NAME_MAX_LINES를 넘을 때만 가운데를 …로 줄여 뒤쪽 용량·옵션을 남긴다."""
+    text = _clean(name) or "상품명 없음"
+    lines = _wrap(text, font, max_px)
+    if len(lines) <= NAME_MAX_LINES:
+        return tuple(lines)
+    tail = text[-NAME_TAIL_CHARS:].lstrip()
+    for head in range(len("".join(lines[:NAME_MAX_LINES])), 0, -1):
+        lines = _wrap(text[:head].rstrip() + "…" + tail, font, max_px)
+        if len(lines) <= NAME_MAX_LINES:
             break
-        lines.append(rest[:cut].rstrip())
-        rest = rest[cut:].lstrip()
     return tuple(lines)
+
+
+def _cut_end(text: str, font, max_px: int) -> str:
+    """머리글·바닥글 한 줄용: 넘치면 끝을 …로 줄인다."""
+    while text and font.getlength(text.rstrip() + "…") > max_px:
+        text = text[:-1]
+    return text.rstrip() + "…"
 
 
 @dataclass(frozen=True)
@@ -162,10 +186,13 @@ def header_texts(data: LabelData) -> list[str]:
     return texts
 
 
-def footer_texts(data: LabelData, page: Page) -> tuple[str, str, str, str]:
-    more = " · 다음 장 있음" if page.index < page.count else ""
-    return (f"{len(data.items)}종·총 {sum(i.qty for i in data.items)}개",
-            f"{data.seq}/{data.total}", f"{page.index}/{page.count}장{more}", data.date)
+def footer_texts(data: LabelData, page: Page) -> tuple[str, str, str]:
+    """(종류·총수량, 장수, 날짜·출력 번호). 장수는 여러 장일 때만, 출력 번호는 이어 뽑기용."""
+    pages = ""
+    if page.count > 1:
+        pages = f"{page.index}/{page.count}장" + (" · 다음 장 있음" if page.index < page.count else "")
+    return (f"{len(data.items)}종·총 {sum(i.qty for i in data.items)}개", pages,
+            f"{data.date} · 출력 No.{data.seq}")
 
 
 def _put(draw: ImageDraw.ImageDraw, box: tuple[int, int, int, int], text: str, px: int,
@@ -179,7 +206,7 @@ def _put(draw: ImageDraw.ImageDraw, box: tuple[int, int, int, int], text: str, p
         px -= 1
         font = _font(px, bold)
     if font.getlength(text) > room:
-        text = fit_name(text, font, room, 1)[0]
+        text = _cut_end(text, font, room)
     x, anchor = {"left": (x0, "lm"), "center": ((x0 + x1) // 2, "mm"), "right": (x1, "rm")}[align]
     draw.text((x, (y0 + y1) // 2), text, font=font, fill=fill, anchor=anchor)
 
@@ -245,10 +272,11 @@ def _draw_page(data: LabelData, page: Page, dpi: int, fmt: LabelFormat, dots: in
         draw.line((x, y0, x, y), fill=0)
 
     # 바닥글
-    widths, x = (0.26, 0.17, 0.34, 0.23), float(left)
-    for text, w, align in zip(footer_texts(data, page), widths, ("left", "center", "center", "right")):
+    widths, x = (0.24, 0.35, 0.41), float(left)
+    for text, w, align in zip(footer_texts(data, page), widths, ("left", "center", "right")):
         x1 = x + (right - left) * w
-        _put(draw, (round(x), bottom - lay.foot_h + pad, round(x1), bottom), text, small, align=align)
+        _put(draw, (round(x), bottom - lay.foot_h + pad, round(x1), bottom), text, small,
+             bold=align == "center", align=align)
         x = x1
     return img
 

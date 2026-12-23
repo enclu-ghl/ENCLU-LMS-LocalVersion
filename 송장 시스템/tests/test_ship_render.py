@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from importlib.util import find_spec
 
 from PIL import ImageOps
@@ -91,12 +92,32 @@ class RenderTest(unittest.TestCase):
     def test_five_short_items_fit_one_page(self):
         self.assertEqual(len(paginate(fake_label(5), 203)), 1)
 
-    def test_long_name_two_lines(self):
+    def test_long_name_printed_whole(self):       # 실측 최대 55자: 모든 용지에서 한 글자도 안 빠진다
+        name = "띄어쓰기없는긴이름" * 5 + "가나다라 100ml"
+        self.assertEqual(len(name), 55)
+        for key, fmt in FORMATS.items():
+            for dpi in (203, 300):
+                d = replace(fake_label(1), items=(LabelItem("S", name, 1, True),))
+                with self.subTest(key=key, dpi=dpi):
+                    lines = paginate(d, dpi, fmt)[0].rows[0][1]
+                    self.assertEqual("".join(lines).replace(" ", ""), ("[사은품]" + name).replace(" ", ""))
+
+    def test_very_long_name_keeps_both_ends(self):
         font = name_font(203)
-        lines = fit_name("가" * 55, font, 300)
-        self.assertEqual(len(lines), 2)
-        self.assertTrue(lines[-1].endswith("…"))
+        lines = fit_name("시작이름" + "가" * 300 + " 옵션 #02 100ml", font, 300)
+        self.assertEqual(len(lines), 6)
+        self.assertTrue(lines[0].startswith("시작이름"))
+        self.assertTrue(lines[-1].endswith("옵션 #02 100ml"))
+        self.assertEqual("".join(lines).count("…"), 1)
         self.assertTrue(all(font.getlength(s) <= 300 for s in lines))
+
+    def test_number_and_unit_not_split(self):     # 100ml가 1 / 00ml로 나뉘면 잘못 읽는다
+        font = name_font(203)
+        for n in range(1, 40):
+            with self.subTest(n=n):
+                self.assertTrue(any("100ml" in s for s in fit_name("가" * n + "100ml", font, 300)))
+        lines = fit_name("A" * 100, font, 300)    # 한 줄보다 긴 영문은 나눌 수밖에 없다
+        self.assertEqual("".join(lines), "A" * 100)
 
     def test_name_edge_values(self):   # 줄바꿈·빈 이름이 와도 멈추지 않는다
         font = name_font(203)
@@ -136,11 +157,13 @@ class RenderTest(unittest.TestCase):
         items = tuple(LabelItem(i.location, i.name, q) for i, q in zip(base.items, (1, 1, 1, 2, 3)))
         d = LabelData(base.tracking_no, base.service, base.region, base.order_no, base.brand,
                       base.market, items, "2027-01-15", 123, 310)
-        from dataclasses import replace
         p = paginate(d, 203)[0]
+        right = "2027-01-15 · 출력 No.123"
         self.assertEqual(footer_texts(d, replace(p, index=1, count=2)),
-                         ("5종·총 8개", "123/310", "1/2장 · 다음 장 있음", "2027-01-15"))
-        self.assertEqual(footer_texts(d, replace(p, index=2, count=2))[2], "2/2장")
+                         ("5종·총 8개", "1/2장 · 다음 장 있음", right))
+        self.assertEqual(footer_texts(d, replace(p, index=2, count=2))[1], "2/2장")
+        self.assertEqual(footer_texts(d, replace(p, index=1, count=1)),     # 한 장짜리는 장수를 안 찍는다
+                         ("5종·총 8개", "", right))
 
     def test_barcode_must_leave_header_room(self):   # 막대가 넓어 머리글이 뭉개지면 거부
         with self.assertRaises(ValueError):
