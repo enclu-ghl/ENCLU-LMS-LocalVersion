@@ -15,6 +15,7 @@ class LabelItem:
     name: str
     qty: int
     is_gift: bool = False
+    option_code: str = ""
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,23 @@ class LabelData:
     seq: int
     total: int
     reprint_count: int = 0
+    cart_no: str = ""
+    order_count: int = 1           # 이 송장에 묶인 주문번호 수 (2 이상 = 합포)
+    dong: str = ""
+
+
+_MARK = re.compile(r"\s*[\[◀(<【]\s*(샘플|사은품|증정품?|비매품)\s*[\]▶)>】]\s*")
+
+
+def item_mark(item: LabelItem) -> tuple[str, str]:
+    """(표식, 표시를 뺀 이름). 이름 맨 앞의 [샘플]·◀샘플▶·[사은품]만 인정한다.
+
+    '[sample market]'처럼 비슷해 보이는 판매 상품이 있어 정확한 모양만 본다. 표시가 없는 사은품 행은 '사은품'.
+    """
+    m = _MARK.match(item.name)
+    if m:
+        return ("샘플" if m.group(1) == "샘플" else "사은품"), item.name[m.end():].strip()
+    return ("사은품" if item.is_gift else ""), item.name.strip()
 
 
 def split_location(value: str | None) -> tuple[str, ...]:
@@ -60,6 +78,7 @@ def fake_label(n_items: int, seq: int = 1, total: int = 1, reprint_count: int = 
         if long_names:
             name = ("띄어쓰기없는아주긴샘플상품명" * 5)[:52] + f"{i + 1:03d}"      # 55자
         items.append(LabelItem(_FAKE_LOCATIONS[i % len(_FAKE_LOCATIONS)], name, i % 3 + 1,
-                               is_gift=i % 4 == 3))
+                               is_gift=i % 4 == 3, option_code=f"SAMPLE{i % 4 + 1:03d}"))
     return LabelData(f"K{seq:013d}", "KSE Light", "E", f"{seq:010d}", "샘플브랜드", "샘플마켓",
-                     tuple(items), "2027-01-15", seq, total, reprint_count)
+                     tuple(items), "2027-01-15", seq, total, reprint_count,
+                     cart_no=f"{seq:09d}", dong="A동")

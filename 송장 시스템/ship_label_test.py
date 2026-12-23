@@ -12,9 +12,11 @@ import csv
 import re
 import sys
 import time
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
+from ship_items import SORTS, prepare_items
 from ship_model import fake_label, is_valid_tracking
 from ship_print import PrintError, check_fits, list_printers, open_info, send
 from ship_render import FORMATS, compose, mm_px, paginate, render
@@ -63,9 +65,11 @@ def cmd_preview(args) -> None:
     fmt = FORMATS[args.format]
     OUT.mkdir(exist_ok=True)
     data = fake_label(args.items, 1, 1, args.reprint, args.long)
+    if args.sort:
+        data = replace(data, items=prepare_items(data.items, args.sort))
     for i, img in enumerate(compose(render(data, args.dpi, fmt, args.dots), args.dpi, fmt), 1):
         path = OUT / (f"{fmt.key}_{args.dpi}dpi_{args.items}줄{'_긴이름' if args.long else ''}"
-                      f"{f'_재출력{args.reprint}' if args.reprint else ''}_{i}.png")
+                      f"{f'_재출력{args.reprint}' if args.reprint else ''}{f'_{args.sort}' if args.sort else ''}_{i}.png")
         img.save(path, dpi=(args.dpi, args.dpi))
         print(path)
 
@@ -161,6 +165,8 @@ def main(argv: list[str] | None = None) -> None:
             p.add_argument("--long", action="store_true", help="긴 상품명")
         if cmd in ("preview", "print"):
             p.add_argument("--reprint", type=int, default=0)
+        if cmd == "preview":
+            p.add_argument("--sort", choices=SORTS, help="같은 상품을 합치고 정렬")
         if cmd in ("preview", "scan"):
             p.add_argument("--dpi", type=int, choices=(203, 300), default=203, help="TSC는 300")
         if cmd in ("print", "scan"):

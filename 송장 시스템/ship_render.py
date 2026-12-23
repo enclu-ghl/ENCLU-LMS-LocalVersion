@@ -13,22 +13,25 @@ from typing import Iterable, Iterator
 from PIL import Image, ImageDraw, ImageFont
 
 from ship_barcode import draw_barcode
-from ship_model import LabelData, LabelItem, split_location
+from ship_model import LabelData, LabelItem, item_mark, split_location
 
 # ── 시험 출력 후 조정할 값 (mm, 90×60 기준. 다른 용지는 scale을 곱한다) ──
-SERVICE_MM = 4.0
+DONG_MM = 3.6
+SERVICE_MM = 2.9
 LOCATION_MM = 3.2
 QTY_MM = 3.2
 NAME_MM = 2.6
 SMALL_MM = 2.4
-REPRINT_MM = 2.8
+REPRINT_MM = 2.5
 BARCODE_H_MM = 12.0        # 높이만 배율 적용, 막대 폭은 적용하지 않음
 LOC_COL_MM = 6.5
 QTY_COL_MM = 8.0
 CELL_PAD_MM = 0.6
 LINE_SPACING = 1.25
+MIN_SHRINK = 0.6           # 칸보다 넓은 한 줄은 이 비율까지 글자를 줄인다
 HEADER_MIN_MM = 22.0       # 바코드 오른쪽 배송·주문·브랜드 자리의 최소 폭
-GIFT_MARK = "[사은품] "
+HEADER_LINES_MM = (DONG_MM, SMALL_MM, SMALL_MM, SMALL_MM, REPRINT_MM)
+MARK_MM = 2.2              # 상품명 앞 '샘플'·'사은품' 상자 글자
 NAME_MAX_LINES = 6         # 이보다 긴 이름만 가운데를 줄인다 (실측 최대 55자는 모두 들어감)
 NAME_TAIL_CHARS = 20
 _WORD = re.compile(r"[0-9A-Za-z.]")
@@ -74,6 +77,11 @@ def _font(px: int, bold: bool) -> ImageFont.FreeTypeFont:
 
 def name_font(dpi: int, scale: float = 1.0) -> ImageFont.FreeTypeFont:
     return _font(mm_px(NAME_MM * scale, dpi), False)
+
+
+def small_font(dpi: int, scale: float = 1.0, shrink: bool = False) -> ImageFont.FreeTypeFont:
+    px = mm_px(SMALL_MM * scale, dpi)
+    return _font(max(8, round(px * MIN_SHRINK)) if shrink else px, False)
 
 
 def _clean(text: object) -> str:
@@ -150,14 +158,22 @@ def _layout(dpi: int, fmt: LabelFormat) -> _Layout:
     margin, pad = mm_px(fmt.margin_mm, dpi), px(CELL_PAD_MM)
     loc_w, qty_w = px(LOC_COL_MM), px(QTY_COL_MM)
     line = round(px(SMALL_MM) * LINE_SPACING)
+    head_right = sum(round(px(mm) * LINE_SPACING) for mm in HEADER_LINES_MM)
     return _Layout(
         width, height, margin, pad, loc_w, qty_w,
         name_w=width - 2 * margin - 4 * loc_w - qty_w - 2 * pad - 2,
         barcode_h=px(BARCODE_H_MM),
-        head_h=px(BARCODE_H_MM) + line + pad,
+        head_h=max(px(BARCODE_H_MM) + line + pad, head_right + 1),
         col_head_h=line, foot_h=line + pad,
         name_line=round(px(NAME_MM) * LINE_SPACING),
         min_row=round(px(LOCATION_MM) * LINE_SPACING) + pad)
+
+
+def _mark_w(mark: str, dpi: int, fmt: LabelFormat) -> int:
+    """표식 상자의 폭 (표식이 없으면 0)."""
+    if not mark:
+        return 0
+    return round(_font(mm_px(MARK_MM * fmt.scale, dpi), True).getlength(mark)) + 2 * _layout(dpi, fmt).pad
 
 
 def paginate(data: LabelData, dpi: int, fmt: LabelFormat = FORMATS["90x60"]) -> list[Page]:
@@ -167,7 +183,8 @@ def paginate(data: LabelData, dpi: int, fmt: LabelFormat = FORMATS["90x60"]) -> 
     pages: list[list] = [[]]
     used = 0
     for item in data.items:
-        lines = fit_name((GIFT_MARK if item.is_gift else "") + item.name, font, lay.name_w)
+        mark, name = item_mark(item)
+        lines = fit_name(name, font, lay.name_w - (_mark_w(mark, dpi, fmt) + lay.pad if mark else 0))
         height = lay.row_h(len(lines))
         if height > lay.body_h:
             raise ValueError(f"상품 한 줄이 용지({fmt.key})보다 큽니다.")
@@ -180,10 +197,21 @@ def paginate(data: LabelData, dpi: int, fmt: LabelFormat = FORMATS["90x60"]) -> 
 
 
 def header_texts(data: LabelData) -> list[str]:
-    texts = [f"{data.service} · {data.region}", f"주문 {data.order_no}", f"{data.brand} · {data.market}"]
+    """배송, 주문(여러 건이면 외 n건), 장바구니, 브랜드·마켓, 재출력. 재출력은 있으면 항상 마지막."""
+    more = f" 외 {data.order_count - 1}건" if data.order_count > 1 else ""
+    texts = [f"{data.service} · {data.region}", f"주문 {data.order_no}{more}"]
+    if data.cart_no:
+        texts.append(f"장바구니 {data.cart_no}")
+    texts.append(f"{data.brand} · {data.market}")
     if data.reprint_count:
         texts.append(f"재출력 {data.reprint_count}회")
     return texts
+
+
+def header_room(data: LabelData, dpi: int, fmt: LabelFormat, dots: int | None = None) -> int:
+    """바코드 오른쪽 머리글이 쓸 수 있는 폭."""
+    lay = _layout(dpi, fmt)
+    return lay.width - 2 * lay.margin - 1 - draw_barcode(data.tracking_no, dpi, lay.barcode_h, dots).width
 
 
 def footer_texts(data: LabelData, page: Page) -> tuple[str, str, str]:
@@ -201,7 +229,7 @@ def _put(draw: ImageDraw.ImageDraw, box: tuple[int, int, int, int], text: str, p
     x0, y0, x1, y1 = box
     text, room = _clean(text), x1 - x0
     font = _font(px, bold)
-    smallest = max(8, round(px * 0.6))
+    smallest = max(8, round(px * MIN_SHRINK))
     while px > smallest and font.getlength(text) > room:
         px -= 1
         font = _font(px, bold)
@@ -230,15 +258,23 @@ def _draw_page(data: LabelData, page: Page, dpi: int, fmt: LabelFormat, dots: in
     _put(draw, (left, top + lay.barcode_h, left + bar.width, top + lay.head_h - pad),
          data.tracking_no, small, bold=True, align="center")
     texts, tx = header_texts(data), left + bar.width
-    sizes = [px(SERVICE_MM), small, small, px(REPRINT_MM)]
+    reprint_at = len(texts) - 1 if data.reprint_count else -1
     y = top
-    for i, (text, size) in enumerate(zip(texts, sizes)):
+    for i, text in enumerate(texts):
+        size = px(DONG_MM if i == 0 else REPRINT_MM if i == reprint_at else SMALL_MM)
         h = round(size * LINE_SPACING)
-        if i == 3:                                           # 재출력은 검은 바탕에 흰 글자
+        if i == reprint_at:                                           # 재출력은 검은 바탕에 흰 글자
             draw.rectangle((tx, y, right, y + h), fill=0)
             _put(draw, (tx + pad, y, right - pad, y + h), text, size, bold=True, align="center", fill=1)
+        elif i == 0:                                         # 왼쪽에 동(크게), 이어서 배송
+            sx = tx
+            if data.dong:
+                room = round((right - tx) * 0.35)
+                _put(draw, (tx, y, tx + room, y + h), data.dong, size, bold=True)
+                sx = tx + min(room, round(_font(size, True).getlength(_clean(data.dong)))) + 3 * pad
+            _put(draw, (sx, y, right, y + h), text, px(SERVICE_MM), bold=True)
         else:
-            _put(draw, (tx, y, right, y + h), text, size, bold=i == 0)
+            _put(draw, (tx, y, right, y + h), text, size)
         y += h
 
     # 표
@@ -260,12 +296,24 @@ def _draw_page(data: LabelData, page: Page, dpi: int, fmt: LabelFormat, dots: in
             for i, part in enumerate(parts):
                 _put(draw, (cols[i] + 1, y, cols[i + 1], y + h), part, px(LOCATION_MM), bold=True,
                      align="center")
+        mark, nx = item_mark(item)[0], cols[4] + pad
+        if mark:                                             # 이름 앞 테두리 상자 (수량 강조와 겹치지 않게 흰 바탕)
+            w, half = _mark_w(mark, dpi, fmt), lay.name_line // 2
+            draw.rectangle((nx, y + h // 2 - half + 1, nx + w, y + h // 2 + half - 1), outline=0,
+                           width=max(1, mm_px(0.2, dpi)))
+            _put(draw, (nx, y + h // 2 - half, nx + w + 1, y + h // 2 + half), mark,
+                 px(MARK_MM), bold=True, align="center")
+            nx += w + pad
         ty = y + (h - len(lines) * lay.name_line) // 2
         for line in lines:
-            draw.text((cols[4] + pad, ty + lay.name_line // 2), line,
+            draw.text((nx, ty + lay.name_line // 2), line,
                       font=name_font(dpi, fmt.scale), fill=0, anchor="lm")
             ty += lay.name_line
-        _put(draw, (cols[5] + 1, y, right, y + h), str(item.qty), px(QTY_MM), bold=True, align="center")
+        many = item.qty > 1                                  # 2개 이상은 검은 바탕에 흰 숫자
+        if many:
+            draw.rectangle((cols[5], y, right, y + h), fill=0)
+        _put(draw, (cols[5] + pad, y, right - pad, y + h), str(item.qty), px(QTY_MM), bold=True,
+             align="center", fill=int(many))
         y += h
     draw.line((left, y, right, y), fill=0)
     for x in (left, cols[4], cols[5], right):

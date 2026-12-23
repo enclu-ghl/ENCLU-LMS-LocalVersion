@@ -1,6 +1,6 @@
 import unittest
 
-from ship_model import fake_label, is_valid_tracking, split_location
+from ship_model import LabelItem, fake_label, is_valid_tracking, item_mark, split_location
 
 CASES = {
     "S": ("S",), "FA0605": ("FA0605",), "DI-15": ("DI", "15"), "TF-03-03": ("TF", "03", "03"),
@@ -15,6 +15,19 @@ class ModelTest(unittest.TestCase):
         for value, want in CASES.items():
             with self.subTest(value=value):
                 self.assertEqual(split_location(value), want)
+
+    def test_item_mark(self):
+        cases = {
+            ("◀샘플▶ 크림 5ml", False): ("샘플", "크림 5ml"), ("◀샘플▶크림", True): ("샘플", "크림"),
+            ("[사은품] 크림", False): ("사은품", "크림"), (" [ 샘플 ][한정] 크림", False): ("샘플", "[한정] 크림"),
+            ("[증정] 크림", False): ("사은품", "크림"), ("크림", True): ("사은품", "크림"), ("크림", False): ("", "크림"),
+            ("[sample market] 크림 80ml", False): ("", "[sample market] 크림 80ml"),   # 실제 판매 상품
+            ("샘플러 세트", False): ("", "샘플러 세트"), ("크림 [샘플]", False): ("", "크림 [샘플]"),
+            ("[샘플]", False): ("샘플", ""),
+        }
+        for (name, gift), want in cases.items():
+            with self.subTest(name=name, gift=gift):
+                self.assertEqual(item_mark(LabelItem("S", name, 1, gift)), want)
 
     def test_tracking(self):
         self.assertTrue(is_valid_tracking("K0000000000001"))

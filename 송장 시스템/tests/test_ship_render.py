@@ -2,11 +2,11 @@ import unittest
 from dataclasses import replace
 from importlib.util import find_spec
 
-from PIL import ImageOps
+from PIL import ImageChops, ImageOps
 
 from ship_model import LabelData, LabelItem, fake_label
-from ship_render import (FORMATS, compose, fit_name, footer_texts, header_texts,
-                         name_font, paginate, render)
+from ship_render import (FORMATS, compose, fit_name, footer_texts, header_room, header_texts,
+                         name_font, paginate, render, small_font)
 
 HAS_ZBAR = find_spec("pyzbar") is not None
 need_zbar = unittest.skipUnless(HAS_ZBAR, "pyzbar 없음 — 판독 시험 못 함")
@@ -100,7 +100,7 @@ class RenderTest(unittest.TestCase):
                 d = replace(fake_label(1), items=(LabelItem("S", name, 1, True),))
                 with self.subTest(key=key, dpi=dpi):
                     lines = paginate(d, dpi, fmt)[0].rows[0][1]
-                    self.assertEqual("".join(lines).replace(" ", ""), ("[사은품]" + name).replace(" ", ""))
+                    self.assertEqual("".join(lines).replace(" ", ""), name.replace(" ", ""))
 
     def test_very_long_name_keeps_both_ends(self):
         font = name_font(203)
@@ -151,6 +151,54 @@ class RenderTest(unittest.TestCase):
     def test_header_texts(self):
         self.assertFalse(any("재출력" in s for s in header_texts(fake_label(1))))
         self.assertIn("재출력 2회", header_texts(fake_label(1, reprint_count=2)))
+
+    def test_header_order_and_cart(self):
+        d = replace(fake_label(1), order_no="0000000001", cart_no="000000009")
+        self.assertEqual(header_texts(d)[1:3], ["주문 0000000001", "장바구니 000000009"])
+        self.assertEqual(header_texts(replace(d, order_count=3))[1], "주문 0000000001 외 2건")
+        self.assertFalse(any("장바구니" in s for s in header_texts(replace(d, cart_no=""))))
+
+    def test_quantity_two_or_more_is_inverted(self):     # 수량 2개 이상만 검은 바탕
+        def black(qty):
+            d = replace(fake_label(1), items=(LabelItem("S", "이름", qty),))
+            img = render(d, 203)[0].convert("L")
+            cell = img.crop((640, 176, 700, 210))
+            return cell.histogram()[0] / (cell.width * cell.height)
+        self.assertLess(black(1), 0.3)
+        for qty in (2, 12, 123456):
+            with self.subTest(qty=qty):
+                self.assertGreater(black(qty), 0.5)
+
+    def test_sample_mark(self):                           # 표식은 상자로, 이름에서는 표시 글자를 뺀다
+        d = replace(fake_label(1), items=(LabelItem("S", "◀샘플▶ 크림 5ml", 1),))
+        self.assertEqual(paginate(d, 203)[0].rows[0][1], ("크림 5ml",))
+        plain = replace(d, items=(LabelItem("S", "크림 5ml", 1),))
+        for key, fmt in FORMATS.items():
+            with self.subTest(key=key):
+                a, b = (render(x, 203, fmt)[0].convert("L") for x in (d, plain))
+                self.assertIsNotNone(ImageChops.difference(a, b).getbbox())
+        only = replace(d, items=(LabelItem("S", "[샘플]", 1),))
+        self.assertEqual(paginate(only, 203)[0].rows[0][1], ("상품명 없음",))
+
+    def test_dong_printed(self):                          # 동 유무에 따라 머리글만 달라진다
+        d = fake_label(1)
+        with_dong, without = (render(x, 203)[0].convert("L") for x in (d, replace(d, dong="")))
+        x0, y0, x1, y1 = ImageChops.difference(with_dong, without).getbbox()
+        self.assertTrue(x0 > 400 and y1 < 60)
+
+    def test_header_numbers_not_cut(self):    # 가장 긴 아마존 형식도 …로 잘리지 않는다
+        no = "000-0000000-0000000"
+        d = replace(fake_label(1), order_no=no, cart_no=no, order_count=12)
+        for key, fmt in FORMATS.items():
+            for dpi in (203, 300):
+                font, room = small_font(dpi, fmt.scale, shrink=True), header_room(d, dpi, fmt)
+                for text in header_texts(d)[1:3]:
+                    with self.subTest(key=key, dpi=dpi, text=text):
+                        self.assertLessEqual(font.getlength(text), room)
+
+    def test_seven_short_rows_kept(self):     # 머리글에 줄을 더해도 90×60에 7줄이 들어간다
+        for dpi in (203, 300):
+            self.assertEqual(len(paginate(fake_label(7, reprint_count=2), dpi)), 1)
 
     def test_footer_texts(self):
         base = fake_label(5, seq=123, total=310, long_names=True)
