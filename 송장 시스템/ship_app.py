@@ -2,7 +2,7 @@
 
 실행: py -3 ship_app.py
 아직 출력하지 않는다. 파일을 읽어 검사 결과와 라벨 모양을 보여 주고, 이지어드민 업로드용 엑셀을 만든다.
-DB는 판매처별 동만 읽는다. 연결 정보가 없으면 동 없이 동작한다.
+DB는 판매처별 동과 피킹존 위치만 읽는다. 연결하지 못하면 둘 없이 동작한다.
 """
 from __future__ import annotations
 
@@ -15,8 +15,8 @@ from tkinter import filedialog, ttk
 
 from PIL import Image, ImageTk
 
-from ship_check import MARKET_NAMES, NO_BRAND, Result, check, gift_summary, resolve_channels, to_label
-from ship_db import DbError, load_choices, load_dongs, save_choices
+from ship_check import MARKET_NAMES, NO_BRAND, Result, check, fill_locations, gift_summary, resolve_channels, to_label
+from ship_db import DbError, load_choices, load_maps, save_choices
 from ship_files import FileError, Loaded, Waybill, load
 from ship_items import DEFAULT_SORT, SORTS
 from ship_render import FORMATS, render
@@ -188,7 +188,9 @@ class App:
             try:
                 loaded = load(paths)
                 try:
-                    dongs, note = load_dongs(), ""
+                    maps = load_maps()
+                    dongs, n = maps.dongs, fill_locations(loaded.waybills, maps.zones)
+                    note = f"KSE 파일의 빈 위치 {n:,}개를 피킹존 자료({maps.zones_at})로 채움" if n else ""
                 except DbError as e:
                     dongs, note = None, str(e)
                 self.q.put((loaded, dongs, note))

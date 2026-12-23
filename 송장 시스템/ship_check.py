@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Mapping
 
 from ship_files import Loaded, Order, Waybill, marked
@@ -38,6 +38,20 @@ def resolve_channels(waybills: list[Waybill], dongs: Mapping[str, str],
         else:
             unknown.setdefault(key, []).append(w)
     return unknown
+
+
+def fill_locations(waybills: list[Waybill], zones: Mapping[str, str]) -> int:
+    """KSE 파일에 위치가 없는 상품만 피킹존 자료(옵션코드 → 위치)로 채우고, 채운 줄 수를 돌려준다.
+
+    KSE는 샘플존 'S'를 빼고 보낸다.
+    """
+    n = 0
+    for w in waybills:
+        for k, item in enumerate(w.items):
+            if not item.location and item.option_code in zones:
+                w.items[k] = replace(item, location=zones[item.option_code])
+                n += 1
+    return n
 
 
 @dataclass

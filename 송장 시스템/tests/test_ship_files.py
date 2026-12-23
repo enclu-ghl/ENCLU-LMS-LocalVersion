@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ship_check import channel_key, check, gift_summary, resolve_channels, to_label
+from ship_check import channel_key, check, fill_locations, gift_summary, resolve_channels, to_label
 from ship_files import FileError, load, split_pack, tidy
 from ship_render import render
 from tests.fake_files import (KSE_HEADER, ORDER_HEADER, FAKE_PERSON, kse_row, order_row, save_html_xls,
@@ -187,6 +187,15 @@ class CheckTest(FileCase):
         self.assertEqual(resolve_channels(ws, dongs, {channel_key(ws[2]): "라쿠텐-나", channel_key(ws[3]): "없어진판매처"}).keys(),
                          {channel_key(ws[3])})
         self.assertEqual((ws[2].brand, to_label(ws[2], "2027-01-15", dongs=dongs).dong), ("라쿠텐-나", "D동"))
+
+    def test_fill_locations(self):
+        got = load([self.kse(
+            kse_row(1, pack="[A-01] 가짜 크림(1), ◀샘플▶ 팩(2)", codes="C1,C2"),
+            kse_row(2, "K0000000000002", "2", "2", pack="모르는 상품(1)", codes="C9"))])
+        self.assertEqual(fill_locations(got.waybills, {"C1": "Z-99", "C2": "S"}), 1)
+        self.assertEqual([[i.location for i in w.items] for w in got.waybills], [["A-01", "S"], [""]])   # KSE 위치가 우선
+        self.assertEqual([w for _, _, w in check(got).rows], [(), ("로케이션 없음",)])                      # 못 찾으면 그대로 경고
+        self.assertEqual(fill_locations(got.waybills, {"C2": "B-1"}), 0)
 
     def test_gift_summary(self):
         g = "◀샘플▶ 마스크팩"

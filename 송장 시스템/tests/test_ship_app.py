@@ -1,11 +1,13 @@
+import gc
 import time
 import tkinter as tk
 import unittest
+from datetime import date
 from unittest import mock
 
 import ship_app
 from ship_app import App
-from ship_db import DbError
+from ship_db import DbError, Maps
 from ship_upload import HEADER
 from tests.fake_files import kse_row, order_row, save_xlsx
 from tests.test_ship_files import FileCase
@@ -21,13 +23,18 @@ class AppTest(FileCase):
         except tk.TclError as e:
             self.skipTest(f"화면을 띄울 수 없음: {e}")
         self.root.withdraw()
-        for target, value in (("load_dongs", mock.Mock(side_effect=DbError("연결 없음"))),        # 시험은 운영 DB에 닿지 않는다
+        for target, value in (("load_maps", mock.Mock(side_effect=DbError("연결 없음"))),        # 시험은 운영 DB에 닿지 않는다
                               ("load_choices", lambda: dict(self.saved)), ("save_choices", self.saved.update)):
             patch = mock.patch(f"ship_app.{target}", value)
             patch.start()
             self.addCleanup(patch.stop)
-        self.addCleanup(self.root.destroy)
+        self.addCleanup(self.close)
         self.app = App(self.root)
+
+    def close(self):
+        self.root.destroy()
+        self.app = self.root = None
+        gc.collect()          # 닫은 창을 다음 시험의 파일 읽기 스레드가 치우면 Tcl이 죽는다
 
     def open(self, *paths):
         self.app.open_files(paths)
@@ -83,10 +90,11 @@ class AppTest(FileCase):
         self.assertEqual((self.rows(), self.app.summary.get(), self.app.result), ([], "", None))
 
     def test_channel_choice(self):
-        ship_app.load_dongs.side_effect = None
-        ship_app.load_dongs.return_value = {"라쿠텐-가": "B동", "라쿠텐-나": "D동", "다른곳": "A동"}
-        k = self.kse(kse_row(1, alias="라쿠텐", cart="000001-20270115-0000000001", 마켓="rakuten"))
+        ship_app.load_maps.side_effect = None
+        ship_app.load_maps.return_value = Maps({"라쿠텐-가": "B동", "라쿠텐-나": "D동", "다른곳": "A동"}, {"C1": "S"}, date(2027, 1, 15))
+        k = self.kse(kse_row(1, alias="라쿠텐", cart="000001-20270115-0000000001", 마켓="rakuten", pack="◀샘플▶ 팩(1)"))
         self.open(k)
+        self.assertIn("빈 위치 1개를 피킹존 자료(2027-01-15)로 채움", self.app.status.get())
         self.assertIn("1건", self.app.ask_text.get())
         self.assertTrue(self.app.ask.winfo_manager())
         self.app.pick.current(1)
