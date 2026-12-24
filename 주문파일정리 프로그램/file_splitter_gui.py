@@ -705,17 +705,18 @@ def clean_qoo10(df, context=None):
 
 
 # ══════════════════════════════════════════════════════════════
-# 큐텐 — 랜덤 사은품 추가 (AX-20261222-01)
+# 큐텐 — 무작위 사은품 추가 (AX-20261222-01)
 #
-# 랜덤 사은품은 주문마다 정해져 있어 OMS에서 일괄로 붙이기 어렵다. 사은품 파일에서 상품명에
-# '랜덤'이 있고 원본 옵션코드에 없는 것만 옵션코드 뒤에 ',코드'로 붙인다.
+# 무작위 사은품은 주문마다 정해져 있어 OMS에서 일괄로 붙이기 어렵다. 사은품 파일에서 상품명에
+# '무작위'이 있고 원본 옵션코드에 없는 것만 옵션코드 뒤에 ',코드'로 붙인다.
+# 등록 표시는 '[무작위]' (사용자, 2026-12-24 — 전에는 '[랜덤]'이었고 이제 인정하지 않는다).
 # 그 밖의 사은품은 OMS에서 붙이므로 여기서는 붙이지 않고 로그로만 알린다.
 #
 # 짝: 원본 (주문번호, 장바구니번호) = 사은품 파일 (주문번호, 주문상세번호)
 # ⚠ clean_qoo10 다음에 불러야 한다 — 옵션코드가 빈 행에 먼저 붙이면 본품 코드가 채워지지 않는다.
 # ══════════════════════════════════════════════════════════════
 GIFT_FILE_COLUMNS = ["주문번호", "주문상세번호", "상품명", "옵션명", "주문수량"]
-RANDOM_GIFT_WORD = "랜덤"
+RANDOM_GIFT_WORD = "무작위"
 
 
 def _split_option_codes(value):
@@ -731,11 +732,11 @@ def _split_option_codes(value):
 
 
 def add_random_gifts(df, gift_df):
-    """정리된 큐텐 df에 랜덤 사은품 코드를 붙인다. 원본 df는 바꾸지 않는다.
+    """정리된 큐텐 df에 무작위 사은품 코드를 붙인다. 원본 df는 바꾸지 않는다.
 
     반환: {"df", "added": 붙인 개수, "orders": 붙은 주문 수,
-           "skipped": {(코드, 상품명): 건수} 랜덤이 아니라 붙이지 않은 것,
-           "check": [사람이 직접 확인할 내용], "matched": 원본에 있던 랜덤 주문 수,
+           "skipped": {(코드, 상품명): 건수} 무작위가 아니라 붙이지 않은 것,
+           "check": [사람이 직접 확인할 내용], "matched": 원본에 있던 무작위 주문 수,
            "unmatched": [원본에 없어 넘긴 주문번호]}
     원본에 있는 주문에만 붙이고 없는 주문은 넘긴다(사용자, 2026-12-23). 파일 종류가 틀리면 ValueError.
     """
@@ -774,7 +775,7 @@ def add_random_gifts(df, gift_df):
         for code, n in _split_option_codes(df.at[idx, "판매자옵션코드"]):
             have.setdefault(code, []).append(n)
         new_codes = []
-        # 본품 줄부터 원본과 짝을 지운다 — 산 상품과 랜덤 사은품이 같은 코드여도 랜덤이 남아 붙는다
+        # 본품 줄부터 원본과 짝을 지운다 — 산 상품과 무작위 사은품이 같은 코드여도 무작위가 남아 붙는다
         for line in lines.sort_values("__random__", kind="stable").to_dict("records"):
             code, name = line["옵션명"], line["상품명"]
             qty = pd.to_numeric(line["주문수량"], errors="coerce")
@@ -2306,10 +2307,10 @@ class OrderTab(ttk.Frame):
         ttk.Entry(raku_inner, textvariable=self.input_path2_var, state="readonly").pack(side="left", fill="x", expand=True)
         ttk.Button(raku_inner, text="파일 선택", command=self.select_input_file2).pack(side="left", padx=(6, 0))
 
-        # 큐텐 전용 — 랜덤 사은품 추가 (AX-20261222-01)
+        # 큐텐 전용 — 무작위 사은품 추가 (AX-20261222-01)
         self.gift_on_var = tk.BooleanVar(value=False)
         self.gift_path_var = tk.StringVar(value="")
-        self.gift_check = ttk.Checkbutton(self.file_frame, text="랜덤 사은품 추가 (사은품 파일 필요)",
+        self.gift_check = ttk.Checkbutton(self.file_frame, text="무작위 사은품 추가 (사은품 파일 필요)",
                                           variable=self.gift_on_var, command=self.on_gift_toggle)
         self.gift_file_row = ttk.Frame(self.file_frame)
         ttk.Label(self.gift_file_row, text="사은품 파일", foreground="#333", font=("맑은 고딕", 9, "bold")).pack(anchor="w", pady=(4, 2))
@@ -2317,7 +2318,7 @@ class OrderTab(ttk.Frame):
         gift_inner.pack(fill="x")
         ttk.Entry(gift_inner, textvariable=self.gift_path_var, state="readonly").pack(side="left", fill="x", expand=True)
         ttk.Button(gift_inner, text="파일 선택", command=self.select_gift_file).pack(side="left", padx=(6, 0))
-        ttk.Label(self.gift_file_row, text="상품명에 '랜덤'이 있고 원본에 없는 사은품만 옵션코드 뒤에 붙입니다. 다른 사은품은 OMS에서 붙여주세요.",
+        ttk.Label(self.gift_file_row, text="상품명에 '무작위'이 있고 원본에 없는 사은품만 옵션코드 뒤에 붙입니다. 다른 사은품은 OMS에서 붙여주세요.",
                   foreground="#888", font=("맑은 고딕", 8)).pack(anchor="w", pady=(4, 0))
 
         # ── 출력 폴더 영역 ──
@@ -2491,7 +2492,7 @@ class OrderTab(ttk.Frame):
             return
         gift_path = self.gift_path_var.get() if platform == "큐텐" and self.gift_on_var.get() else ""
         if platform == "큐텐" and self.gift_on_var.get() and not gift_path:
-            messagebox.showwarning("입력 필요", "랜덤 사은품을 추가하려면 사은품 파일도 선택해주세요.\n(추가하지 않으려면 체크를 풀어주세요)")
+            messagebox.showwarning("입력 필요", "무작위 사은품을 추가하려면 사은품 파일도 선택해주세요.\n(추가하지 않으려면 체크를 풀어주세요)")
             return
         if not brand:
             messagebox.showwarning("입력 필요", "브랜드를 선택해주세요. (없으면 '브랜드 관리' 탭에서 먼저 추가)")
@@ -2764,38 +2765,38 @@ class OrderTab(ttk.Frame):
                     self.log(f"    ... 외 {len(errors) - 30}건 더 있음")
 
             if gift_path:
-                # 분류보다 먼저 붙인다 — 랜덤 코드가 다르면 싱글·일괄에서도 다른 구성으로 나뉜다
+                # 분류보다 먼저 붙인다 — 무작위 코드가 다르면 싱글·일괄에서도 다른 구성으로 나뉜다
                 try:
                     gift = add_random_gifts(df_cleaned, read_wms_excel(gift_path))
                 except ValueError as e:
-                    self.log(f"❌ 랜덤 사은품 추가 실패 — 저장을 중단합니다: {e}")
+                    self.log(f"❌ 무작위 사은품 추가 실패 — 저장을 중단합니다: {e}")
                     self.after(0, lambda m=str(e): messagebox.showerror("사은품 추가 실패 — 저장 중단", m))
                     self._finish_run("🔴 오류")
                     return
                 df_cleaned = gift["df"]
-                self.log(f"🎁 랜덤 사은품 추가: 주문 {gift['orders']:,}건에 {gift['added']:,}개")
+                self.log(f"🎁 무작위 사은품 추가: 주문 {gift['orders']:,}건에 {gift['added']:,}개")
                 if gift["unmatched"]:
                     more = f" 외 {len(gift['unmatched']) - 10}건" if len(gift["unmatched"]) > 10 else ""
                     self.log(f"    원본에 없어 넘긴 사은품 주문 {len(gift['unmatched']):,}건: "
                              f"{', '.join(gift['unmatched'][:10])}{more}")
                 if not gift["matched"]:
                     self.after(0, lambda: messagebox.showwarning(
-                        "랜덤 사은품 확인",
+                        "무작위 사은품 확인",
                         "사은품 파일의 주문이 원본에 하나도 없어 사은품을 붙이지 않고 저장합니다.\n"
                         "같은 날짜·같은 브랜드의 파일인지 확인해주세요."))
                 if gift["skipped"]:
-                    self.log("    랜덤이 아니라서 붙이지 않은 사은품·상품 (OMS에서 붙이는지 확인):")
+                    self.log("    무작위가 아니라서 붙이지 않은 사은품·상품 (OMS에서 붙이는지 확인):")
                     for (code, name), n in gift["skipped"].items():
                         self.log(f"    - {name} ({code}): {n:,}건")
                 if gift["check"]:
-                    self.log(f"⚠️ 직접 확인할 랜덤 사은품 {len(gift['check'])}건:")
+                    self.log(f"⚠️ 직접 확인할 무작위 사은품 {len(gift['check'])}건:")
                     for line in gift["check"]:
                         self.log(f"    - {line}")
                     shown = "\n".join(gift["check"][:10])
                     more = f"\n... 외 {len(gift['check']) - 10}건 (로그 확인)" if len(gift["check"]) > 10 else ""
                     self.after(0, lambda m=shown + more: messagebox.showwarning(
-                        "랜덤 사은품 직접 확인",
-                        f"아래 주문은 랜덤 사은품을 붙이지 못했습니다. 직접 확인해주세요.\n\n{m}"))
+                        "무작위 사은품 직접 확인",
+                        f"아래 주문은 무작위 사은품을 붙이지 못했습니다. 직접 확인해주세요.\n\n{m}"))
 
             date_str = datetime.now().strftime("%Y%m%d")
             self.set_status("💾 저장 중...")
