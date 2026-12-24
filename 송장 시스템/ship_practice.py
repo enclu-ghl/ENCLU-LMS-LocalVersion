@@ -32,14 +32,24 @@ class PracticeSession:
 
 
 def stamp(pages: Iterable[Image.Image], dpi: int) -> Iterator[Image.Image]:
-    """아래쪽 '종류·수량' 옆 빈자리에 검은 바탕 '연습용'을 찍는다."""
+    """맨 아랫줄에서 글자가 없는 가장 넓은 자리에 검은 바탕 '연습용'을 찍는다. 장 번호·날짜를 가리지 않는다."""
     for page in pages:
         page = page.copy()
-        x0, x1, y1 = mm_px(20, dpi), mm_px(31, dpi), page.height - mm_px(1.6, dpi)
-        y0 = y1 - mm_px(4, dpi)
-        draw = ImageDraw.Draw(page)
-        draw.rectangle((x0, y0, x1, y1), fill=0)
-        draw.text(((x0 + x1) // 2, (y0 + y1) // 2), "연습용", font=_font(mm_px(2.8, dpi), True), fill=1, anchor="mm")
+        y1 = page.height - mm_px(1.6, dpi)
+        y0, left = y1 - mm_px(4, dpi), round(page.width * 0.15)
+        strip = page.crop((left, y0, round(page.width * 0.85), y1 + 1)).convert("L")
+        run = best = (0, 0)                                    # (시작, 폭)
+        for x in range(strip.width):
+            blank = strip.crop((x, 0, x + 1, strip.height)).getextrema()[0] == 255
+            run = (run[0], run[1] + 1) if blank else (x + 1, 0)
+            best = max(best, run, key=lambda r: r[1])
+        gap = mm_px(0.4, dpi)
+        size = min(mm_px(2.8, dpi), (best[1] - 4 * gap) // 3)      # 세 글자가 들어갈 크기
+        if size >= 8:
+            mid, half = left + best[0] + best[1] // 2, (3 * size) // 2 + gap
+            draw = ImageDraw.Draw(page)
+            draw.rectangle((mid - half, y0, mid + half, y1), fill=0)
+            draw.text((mid, (y0 + y1) // 2), "연습용", font=_font(size, True), fill=1, anchor="mm")
         yield page
 
 

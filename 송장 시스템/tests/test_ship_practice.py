@@ -1,12 +1,15 @@
 import gc
 import time
+from dataclasses import replace
 import tkinter as tk
 import unittest
 from unittest import mock
 
+from PIL import ImageChops
+
 import ship_practice
 from ship_model import fake_label
-from ship_render import render
+from ship_render import FORMATS, render
 from tests.temp_pg import PgCase
 from tests.test_ship_store import bill, no
 
@@ -65,6 +68,18 @@ class PracticeTest(PgCase):
         self.assertNotEqual(got.tobytes(), page.tobytes())
         box = (0, 0, page.width, round(page.height * 0.85))           # 상품 표와 바코드는 가리지 않는다
         self.assertEqual(got.crop(box).tobytes(), page.crop(box).tobytes())
+
+    def test_stamp_hides_nothing(self):                                 # 장 번호·날짜 글자를 덮지 않는다
+        for paper in ("90x60", "100x80", "100x150"):
+            pages = render(replace(fake_label(30), seq=99999), 203, FORMATS[paper])
+            self.assertGreater(len(pages), 1)
+            pages.append(render(fake_label(1), 203, FORMATS[paper])[0])
+            for page, got in zip(pages, ship_practice.stamp(pages, 203)):
+                page, got = page.convert("L"), got.convert("L")
+                box = ImageChops.difference(page, got).getbbox()       # 안 찍혔으면 None이라 실패한다
+                with self.subTest(paper=paper):
+                    self.assertIsNotNone(box)
+                    self.assertEqual(page.crop(box).getextrema(), (255, 255))      # 찍은 자리는 원래 빈칸
 
 
 if __name__ == "__main__":
