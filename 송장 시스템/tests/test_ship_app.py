@@ -104,6 +104,27 @@ class AppTest(FileCase):
         self.open(k)                                          # 다음 파일부터는 묻지 않는다
         self.assertFalse(self.app.ask.winfo_manager())
 
+    def test_no_channel_does_not_block_the_rest(self):
+        ship_app.load_maps.side_effect = None
+        ship_app.load_maps.return_value = Maps({"가": "B동", "나": "D동"}, {}, None)
+        k = self.kse(kse_row(1, alias="가"), kse_row(2, "K0000000000002", "0000000002", "000000002", alias=""))
+        self.app.on_save = mock.Mock()
+        self.open(k)
+        with mock.patch("ship_app.messagebox.askyesno", return_value=False):
+            self.app.save()
+        self.app.on_save.assert_not_called()
+        with mock.patch("ship_app.messagebox.askyesno", return_value=True) as ask:
+            self.app.save()
+        self.assertIn("K0000000000002", ask.call_args.args[1])
+        self.assertEqual([w.tracking_no for w in self.app.on_save.call_args.args[0]], ["K0000000000001"])
+        self.app.pick.current(1)                              # 직접 정하면 저장하지만 다음 파일까지 기억하지는 않는다
+        self.app.choose_channel()
+        self.app.save()
+        self.assertEqual(len(self.app.on_save.call_args.args[0]), 2)
+        self.assertEqual(self.saved, {})
+        self.open(k)
+        self.assertEqual(len(self.app.unknown), 1)
+
     def test_upload(self):
         self.open(self.kse(kse_row(1)), save_xlsx(self.dir / "l.xlsx", HEADER, [upload_row(1), upload_row(2, "K0000000000009", "2")]))
         self.app.upload()

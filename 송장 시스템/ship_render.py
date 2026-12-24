@@ -36,6 +36,7 @@ NAME_MAX_LINES = 6         # 이보다 긴 이름만 가운데를 줄인다 (실
 NAME_TAIL_CHARS = 20
 UNKNOWN_BOX = "박스 확인"
 _WORD = re.compile(r"[0-9A-Za-z.]")
+_BRACKET = re.compile(r"\([^()]{1,10}\)|\[[^\[\]]{1,10}\]")
 
 
 @dataclass(frozen=True)
@@ -89,8 +90,23 @@ def _clean(text: object) -> str:
     return " ".join(str(text).split())
 
 
+def _keep_bracket(text: str, cut: int) -> int:
+    """짧은 괄호 안에서 줄이 바뀌면 여는 괄호 앞으로 당긴다. 긴 괄호는 닫는 괄호만 혼자 넘어가지 않게 한다."""
+    if cut >= len(text):
+        return cut
+    for m in _BRACKET.finditer(text):
+        if 0 < m.start() < cut < m.end():
+            return m.start()
+    if text[cut] not in ")]" or cut < 2:
+        return cut
+    back = cut - 1
+    while back > 0 and _WORD.match(text[back]) and _WORD.match(text[back - 1]):
+        back -= 1
+    return back or cut
+
+
 def _wrap(text: str, font, max_px: int) -> list[str]:
-    """글자 단위로 줄을 바꾼다. 영문·숫자 묶음(100ml)은 한 줄에 들어가면 나누지 않는다."""
+    """글자 단위로 줄을 바꾼다. 영문·숫자 묶음(100ml)과 짧은 괄호(100매)는 한 줄에 들어가면 나누지 않는다."""
     lines: list[str] = []
     while text:
         cut = len(text)
@@ -101,6 +117,7 @@ def _wrap(text: str, font, max_px: int) -> list[str]:
             while start > 0 and _WORD.match(text[start - 1]):
                 start -= 1
             cut = start or cut
+        cut = _keep_bracket(text, cut)
         lines.append(text[:cut].rstrip())
         text = text[cut:].lstrip()
     return lines

@@ -34,6 +34,11 @@ class FilterTest(unittest.TestCase):
                 self.assertEqual(self.pick(**kw), want)
         self.assertEqual({k.replace("_", " ") for kw, _ in cases for k in kw}, {*CHOICES, *TEXTS})       # 빠진 조건 없이 시험
 
+    def test_text(self):                              # 확인 창에 번호가 중간에서 잘려 나오지 않는다
+        no = [f"K{n:013d}" for n in range(1, 8)]
+        self.assertEqual(str(Filter.read({"송장·주문번호": "\n".join(no[:3])})), "송장·주문번호 " + " ".join(no[:3]))
+        self.assertEqual(str(Filter.read({"동": "A동", "송장·주문번호": ", ".join(no)})), f"동 A동, 송장·주문번호 {no[0]} 외 6개")
+
     def test_range(self):
         self.assertEqual([parse_range(t, "x") for t in ("", "3", "2~5", " 3 - ", "-2")], [None, (3, 3), (2, 5), (3, 10**6), (0, 2)])
         for bad in ("많이", "5-2", "-", "1-2-3", "1.5"):

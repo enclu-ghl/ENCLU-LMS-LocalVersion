@@ -57,7 +57,12 @@ class Filter:
         return f
 
     def __str__(self) -> str:
-        return ", ".join(f"{k} {v[:30]}" for k, v in self.values)
+        def short(k: str, v: str) -> str:
+            if k != "송장·주문번호":
+                return v[:30]
+            numbers = [n for n in re.split(r"[\s,;]+", v) if n]          # 번호는 중간에서 자르지 않는다
+            return " ".join(numbers) if len(numbers) <= 5 else f"{numbers[0]} 외 {len(numbers) - 1}개"
+        return ", ".join(f"{k} {short(k, v)}" for k, v in self.values)
 
     def pick(self, rows: list[Saved]) -> list[Saved]:
         v = dict(self.values)

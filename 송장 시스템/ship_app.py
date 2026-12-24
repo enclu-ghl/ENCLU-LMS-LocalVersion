@@ -11,7 +11,7 @@ import queue
 import threading
 import tkinter as tk
 from datetime import date
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageTk
 
@@ -45,6 +45,7 @@ class App:
         self.loaded: Loaded | None = None
         self.dongs: dict[str, str] | None = None    # 판매처 → 동. DB에 연결하지 못하면 None
         self.unknown: dict[str, list[Waybill]] = {}
+        self.once: dict[str, str] = {}             # 이번 파일에만 쓰는 판매처 (별칭도 점포 번호도 없는 송장)
         self.only: set[str] | None = None          # 사은품 요약에서 고른 송장만 볼 때
         self.selected: Waybill | None = None
         self.pages: list[Image.Image] = []
@@ -220,6 +221,7 @@ class App:
             self._say(got, error=True)
         else:
             self.loaded, self.dongs, note = got
+            self.once = {}
             self.analyze()
             self._say(" · ".join(f"{kind} {name} {n:,}줄" for name, kind, n in self.loaded.files) + (f"\n{note}" if note else ""))
 
@@ -232,7 +234,7 @@ class App:
         """읽은 파일을 판매처 → 검사 → 화면 순서로 처리한다."""
         self.unknown = {}
         if self.loaded and self.dongs is not None:
-            self.unknown = resolve_channels(self.loaded.waybills, self.dongs, load_choices())
+            self.unknown = resolve_channels(self.loaded.waybills, self.dongs, {**load_choices(), **self.once})
         self.ask.pack_forget()
         if self.unknown:
             key, group = next(iter(self.unknown.items()))
@@ -250,8 +252,13 @@ class App:
     def choose_channel(self):
         n = self.pick.current()
         if self.unknown and n >= 0:
+            key = next(iter(self.unknown))
+            if key.endswith("||"):                  # 마켓만 아는 송장: 기억해 두면 다음의 다른 판매처 송장까지 여기로 간다
+                self.once[key] = self.pick_names[n]
+                self.analyze()
+                return
             try:
-                save_choices({**load_choices(), next(iter(self.unknown)): self.pick_names[n]})
+                save_choices({**load_choices(), key: self.pick_names[n]})
             except OSError as e:
                 self._say(f"정한 판매처를 저장하지 못했습니다 ({type(e).__name__}).", error=True)
                 return
@@ -263,12 +270,16 @@ class App:
             self._say("먼저 파일을 골라 주세요.", error=True)
         elif self.dongs is None:
             self._say("DB에 연결하지 못해 동을 모르는 상태입니다. 파일을 다시 골라 주세요.", error=True)
-        elif self.unknown:
-            self._say("판매처를 정하지 못한 송장이 있습니다. 위에서 판매처를 먼저 정해 주세요.", error=True)
         else:
-            good = [w for w, block, _ in self.result.rows if not block]
+            skip = {w.tracking_no for group in self.unknown.values() for w in group}
+            if skip and not messagebox.askyesno(
+                    "판매처를 모르는 송장", f"판매처를 정하지 못한 송장 {len(skip):,}건은 빼고 저장할까요?\n\n" + "\n".join(sorted(skip)[:8])
+                    + ("\n…" if len(skip) > 8 else "") + "\n\n뺀 송장은 이 프로그램에서 출력되지 않습니다.", parent=self.root):
+                self._say("위에서 판매처를 먼저 정해 주세요.", error=True)
+                return
+            good = [w for w, block, _ in self.result.rows if not block and w.tracking_no not in skip]
             left = len(self.result.rows) - len(good)
-            self._say(f"송장 {len(good):,}건을 저장합니다." + (f" 막음 {left:,}건은 저장하지 않습니다." if left else ""), error=bool(left))
+            self._say(f"송장 {len(good):,}건을 저장합니다." + (f" 막음·판매처 모름 {left:,}건은 저장하지 않습니다." if left else ""), error=bool(left))
             self.on_save(good, self.dongs)
 
     # ── 이지어드민 업로드 파일 ──

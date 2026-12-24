@@ -119,6 +119,18 @@ class RenderTest(unittest.TestCase):
         lines = fit_name("A" * 100, font, 300)    # 한 줄보다 긴 영문은 나눌 수밖에 없다
         self.assertEqual("".join(lines), "A" * 100)
 
+    def test_short_bracket_stays_together(self):  # '(100매' 다음 줄에 ')'만 남지 않는다 (2026-12-24 실제 파일)
+        font = name_font(203)
+        for tail in ("(100매)", "[100매]", "(아주 긴 괄호 속 설명 글 100ml)", "(100매) 기획"):
+            for n in range(1, 40):
+                text = "가" * n + " " + tail
+                with self.subTest(tail=tail, n=n):
+                    lines = fit_name(text, font, 300)
+                    self.assertEqual("".join(lines).replace(" ", ""), text.replace(" ", ""))
+                    self.assertFalse(any(s[0] in ")]" for s in lines))
+                    self.assertTrue(len(tail) > 12 or any(tail[:6] in s for s in lines))
+                    self.assertTrue("ml" not in tail or any("100ml)" in s for s in lines))
+
     def test_name_edge_values(self):   # 줄바꿈·빈 이름이 와도 멈추지 않는다
         font = name_font(203)
         self.assertEqual(fit_name("샘플\n크림", font, 300), ("샘플 크림",))
